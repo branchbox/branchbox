@@ -495,6 +495,25 @@ impl ComposeModule {
         }
     }
 
+    /// What Compose reported, without the tunnel token. Compose quotes env-file text it cannot
+    /// parse, and this message is printed, logged and kept in the registry.
+    fn compose_error(compose_file: &Path, output: &std::process::Output) -> String {
+        let credentials =
+            fs::read(compose_file.with_file_name(".cloudflared.env")).unwrap_or_default();
+        let credentials = String::from_utf8_lossy(&credentials);
+        // The quote can be any part of any line, with escapes, so look for the words in it. A real
+        // token is one long word with capitals. Names that the reader needs are short or lower case.
+        let mut secrets: Vec<&str> = credentials
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| word.len() >= 16 && word.contains(|c: char| c.is_ascii_uppercase()))
+            .collect();
+        secrets.sort_by_key(|word| std::cmp::Reverse(word.len()));
+        secrets.iter().fold(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            |message, secret| message.replace(secret, "[REDACTED]"),
+        )
+    }
+
     fn down_project(&self, feature_dir: &Path, compose_file: &Path, project: &str) -> Result<()> {
         let compose_file = compose_file
             .to_str()
@@ -525,7 +544,7 @@ impl ComposeModule {
             tracing::warn!(
                 "Docker Compose down failed for '{}'; trying exact label cleanup: {}",
                 project,
-                String::from_utf8_lossy(&output.stderr).trim()
+                Self::compose_error(Path::new(compose_file), &output).trim()
             );
         }
         self.cleanup_project_resources(project)
@@ -679,10 +698,9 @@ impl Module for ComposeModule {
                 .map_err(|e| Error::validation(format!("Failed to validate compose: {}", e)))?;
 
             if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(Error::validation(format!(
                     "Docker Compose configuration is invalid: {}",
-                    stderr
+                    Self::compose_error(&compose_file, &output)
                 )));
             }
 
@@ -856,6 +874,41 @@ mod tests {
         assert!(persist_teardown_projects(source.path(), &projects).is_err());
         assert_eq!(fs::read_to_string(&private).unwrap(), "unchanged\n");
         assert!(!other.path().join(".branchbox.env").exists());
+    }
+
+    #[test]
+    fn compose_errors_hide_the_tunnel_token_but_not_names() {
+        let temp = TempDir::new().unwrap();
+        let token = "composeErrorSentinel0123456789";
+        let cut_off = &token[..20];
+        // A file that Compose cannot parse need not have one assignment per line.
+        fs::write(
+            temp.path().join(".cloudflared.env"),
+            format!(
+                "DEV_HOSTNAME=\"dev-internationalization.mycompany.com\"; TUNNEL_TOKEN=\"{cut_off} {token}\"\n"
+            ),
+        )
+        .unwrap();
+        let shown = |stderr: &str| {
+            let output = std::process::Output {
+                status: Default::default(),
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            };
+            ComposeModule::compose_error(&temp.path().join("compose.yaml"), &output)
+        };
+
+        assert_eq!(
+            shown(&format!("in variable name \"{cut_off} {token}")),
+            "in variable name \"[REDACTED] [REDACTED]"
+        );
+        for error in [
+            "required variable HOSTNAME is missing a value",
+            "service \"web\" refers to undefined network mycompany",
+            "env file /work/internationalization/.devcontainer/.app.env not found",
+        ] {
+            assert_eq!(shown(error), error);
+        }
     }
 
     #[test]
