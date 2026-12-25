@@ -168,8 +168,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compose module, and no longer has `docker compose down --volumes` run on its project, on a first
   start or on a `--reuse` start that lost the file. A file nobody provides, an unsupported key and
   every other Compose error still fail the module; the database and specs modules now run anyway,
-  and the warning names the module that failed. Compose errors that quote a malformed tunnel token
-  show `[REDACTED]` in its place.
+  and the warning names the module that failed. The module's error shows `[REDACTED]` in place of a
+  malformed token from `.devcontainer/.cloudflared.env`.
 
 #### macOS app
 

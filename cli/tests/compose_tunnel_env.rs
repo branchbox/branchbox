@@ -479,8 +479,8 @@ fn compose_errors_the_tunnel_cannot_fix_are_still_reported() {
 }
 
 /// Compose quotes what it cannot parse. Now that the file is there on the first start too, that
-/// must not put the token into the output, the log or the registry. Words that the Compose file has
-/// as well, such as the name of the file to fix, stay.
+/// must not put the token into the output, the log or the registry. The name of the file to fix
+/// stays readable, although a part of it is in the value too.
 #[test]
 fn a_malformed_token_is_reported_without_showing_it() {
     let fixture = Fixture::new(COMPOSE);

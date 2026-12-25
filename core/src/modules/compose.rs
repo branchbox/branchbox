@@ -501,15 +501,13 @@ impl ComposeModule {
         let credentials =
             fs::read(compose_file.with_file_name(".cloudflared.env")).unwrap_or_default();
         let credentials = String::from_utf8_lossy(&credentials);
-        let compose = fs::read_to_string(compose_file).unwrap_or_default();
-        let public = format!("{} {compose}", compose_file.display());
         // The quote can be any part of any line, with escapes, so look for the words in it. A real
-        // token is one long word. A word that the Compose file or its path has too is no secret.
+        // token is one long word. Shorter words and the hostname can be names that the reader needs.
         let mut secrets: Vec<&str> = credentials
             .lines()
-            .filter(|line| !line.starts_with('#'))
+            .filter(|line| !line.starts_with("DEV_HOSTNAME="))
             .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric()))
-            .filter(|word| word.len() >= 8 && !public.contains(word))
+            .filter(|word| word.len() >= 16)
             .collect();
         secrets.sort_by_key(|word| std::cmp::Reverse(word.len()));
         secrets.iter().fold(
@@ -878,6 +876,40 @@ mod tests {
         assert!(persist_teardown_projects(source.path(), &projects).is_err());
         assert_eq!(fs::read_to_string(&private).unwrap(), "unchanged\n");
         assert!(!other.path().join(".branchbox.env").exists());
+    }
+
+    #[test]
+    fn compose_errors_hide_the_tunnel_token_but_not_names() {
+        let temp = TempDir::new().unwrap();
+        let token = "composeErrorSentinel0123456789";
+        let cut_off = &token[..20];
+        fs::write(
+            temp.path().join(".cloudflared.env"),
+            format!(
+                "TUNNEL_TOKEN=\"{cut_off} {token}\nDEV_HOSTNAME=dev-internationalization.mycompany.com\n"
+            ),
+        )
+        .unwrap();
+        let shown = |stderr: &str| {
+            let output = std::process::Output {
+                status: Default::default(),
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            };
+            ComposeModule::compose_error(&temp.path().join("compose.yaml"), &output)
+        };
+
+        assert_eq!(
+            shown(&format!("unterminated quoted value \"{cut_off} {token}")),
+            "unterminated quoted value \"[REDACTED] [REDACTED]"
+        );
+        for error in [
+            "required variable HOSTNAME is missing a value",
+            "service \"web\" refers to undefined network mycompany",
+            "env file /work/internationalization/.devcontainer/.app.env not found",
+        ] {
+            assert_eq!(shown(error), error);
+        }
     }
 
     #[test]
