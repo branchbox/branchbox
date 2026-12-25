@@ -502,12 +502,10 @@ impl ComposeModule {
             fs::read(compose_file.with_file_name(".cloudflared.env")).unwrap_or_default();
         let credentials = String::from_utf8_lossy(&credentials);
         // The quote can be any part of any line, with escapes, so look for the words in it. A real
-        // token is one long word. Shorter words and the hostname can be names that the reader needs.
+        // token is one long word with capitals. Names that the reader needs are short or lower case.
         let mut secrets: Vec<&str> = credentials
-            .lines()
-            .filter(|line| !line.starts_with("DEV_HOSTNAME="))
-            .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric()))
-            .filter(|word| word.len() >= 16)
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| word.len() >= 16 && word.contains(|c: char| c.is_ascii_uppercase()))
             .collect();
         secrets.sort_by_key(|word| std::cmp::Reverse(word.len()));
         secrets.iter().fold(
@@ -883,10 +881,11 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let token = "composeErrorSentinel0123456789";
         let cut_off = &token[..20];
+        // A file that Compose cannot parse need not have one assignment per line.
         fs::write(
             temp.path().join(".cloudflared.env"),
             format!(
-                "TUNNEL_TOKEN=\"{cut_off} {token}\nDEV_HOSTNAME=dev-internationalization.mycompany.com\n"
+                "DEV_HOSTNAME=\"dev-internationalization.mycompany.com\"; TUNNEL_TOKEN=\"{cut_off} {token}\"\n"
             ),
         )
         .unwrap();
@@ -900,8 +899,8 @@ mod tests {
         };
 
         assert_eq!(
-            shown(&format!("unterminated quoted value \"{cut_off} {token}")),
-            "unterminated quoted value \"[REDACTED] [REDACTED]"
+            shown(&format!("in variable name \"{cut_off} {token}")),
+            "in variable name \"[REDACTED] [REDACTED]"
         );
         for error in [
             "required variable HOSTNAME is missing a value",
