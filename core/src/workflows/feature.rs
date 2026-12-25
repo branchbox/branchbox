@@ -866,10 +866,26 @@ impl FeatureWorkflow {
             warnings.push("Skipped .env provisioning (source file not found)".to_string());
         }
 
-        let previous_service_url = std::env::var("SERVICE_URL").ok();
-        if let Some(summary) = adapter_summary.as_ref() {
-            std::env::set_var("SERVICE_URL", &summary.service_url);
-        }
+        let run_modules = |handles| {
+            let previous_service_url = std::env::var("SERVICE_URL").ok();
+            if let Some(summary) = adapter_summary.as_ref() {
+                std::env::set_var("SERVICE_URL", &summary.service_url);
+            }
+            let outcome = self.run_module_setup(handles, &worktree_path, &forced_modules);
+            match previous_service_url {
+                Some(value) => std::env::set_var("SERVICE_URL", value),
+                None => std::env::remove_var("SERVICE_URL"),
+            }
+            outcome
+        };
+        // Compose validates a file that the tunnel step below writes, so it waits for that step. So
+        // does the legacy tunnel module, which only a policy adds: it writes the same file without
+        // the symlink guard and can call Cloudflare, so it only runs once Compose has passed.
+        let (waiting, handles): (Vec<_>, Vec<_>) = handles
+            .into_iter()
+            .enumerate()
+            .partition(|(_, handle)| matches!(handle.name.as_str(), "compose" | "tunnel"));
+        let handles = handles.into_iter().map(|(_, handle)| handle).collect();
         let previous_reuse_policy = std::env::var_os("BRANCHBOX_DEVCONTAINER_REUSE_POLICY");
         let devcontainer_sync_strategy =
             if std::env::var("BRANCHBOX_DEVCONTAINER_STRATEGY").as_deref() == Ok("symlink") {
@@ -885,14 +901,10 @@ impl FeatureWorkflow {
         } else {
             std::env::remove_var("BRANCHBOX_DEVCONTAINER_REUSE_POLICY");
         }
-        let setup_outcome = self.run_module_setup(handles, &worktree_path, &forced_modules);
+        let setup_outcome = run_modules(handles);
         match previous_reuse_policy {
             Some(value) => std::env::set_var("BRANCHBOX_DEVCONTAINER_REUSE_POLICY", value),
             None => std::env::remove_var("BRANCHBOX_DEVCONTAINER_REUSE_POLICY"),
-        }
-        match previous_service_url {
-            Some(value) => std::env::set_var("SERVICE_URL", value),
-            None => std::env::remove_var("SERVICE_URL"),
         }
         if reuse_existing {
             if let Some(conflict) = setup_outcome.executions.iter().find(|outcome| {
@@ -909,6 +921,7 @@ impl FeatureWorkflow {
         if !setup_outcome.warnings.is_empty() {
             warnings.extend(setup_outcome.warnings.clone());
         }
+        let module_warnings = warnings.len();
         let mut module_outcomes = setup_outcome.executions.clone();
         for record in &skip_records {
             if module_outcomes
@@ -925,7 +938,7 @@ impl FeatureWorkflow {
                 forced: matches!(record.reason, ModuleSkipReason::Policy),
             });
         }
-        let module_reports = setup_outcome.reports;
+        let mut module_reports = setup_outcome.reports;
         if runtime_kind != RuntimeProviderKind::InGuest && !reuse_existing {
             let stash_warnings = self.apply_stash_to_worktree(&stash_state, &worktree_path);
             if !stash_warnings.is_empty() {
@@ -1012,6 +1025,26 @@ impl FeatureWorkflow {
                 "SBX devcontainer requires .devcontainer/.cloudflared.env, but Cloudflare credentials are not configured. Set CLOUDFLARE_TUNNEL_TOKEN or configure tunnel.providers.cloudflared before retrying; no sandbox was created."
                     .to_string(),
             ));
+        }
+
+        // Compose refuses a missing `env_file`. One that is missing by now is missing for real.
+        let tunnel_file_written = tunnel_state
+            .as_ref()
+            .is_some_and(|state| state.status == FeatureTunnelStatus::Active);
+        for (slot, handle) in waiting {
+            let mut earlier = module_outcomes.iter().take(slot);
+            if !earlier.all(|outcome| outcome.status == ModuleStatus::Success) {
+                break;
+            }
+            // The legacy module would put its own version in place of the file just written.
+            if handle.name == "tunnel" && tunnel_file_written {
+                break;
+            }
+            // Reported in its place in the plan.
+            let outcome = run_modules(vec![handle]);
+            warnings.splice(module_warnings..module_warnings, outcome.warnings);
+            module_outcomes.splice(slot..slot, outcome.executions);
+            module_reports.splice(slot..slot, outcome.reports);
         }
 
         let runtime_context = RuntimeContext {
@@ -3192,8 +3225,11 @@ impl FeatureWorkflow {
                     ));
                 }
             }
-            if !warnings.iter().any(|w| w.contains("Module setup aborted")) {
-                warnings.push("Module setup aborted due to earlier failures".to_string());
+            if let Some(failed) = executions.last() {
+                warnings.push(format!(
+                    "Module '{}' failed; setup is incomplete",
+                    failed.module
+                ));
             }
         }
 

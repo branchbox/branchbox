@@ -495,6 +495,29 @@ impl ComposeModule {
         }
     }
 
+    /// What Compose reported, without the tunnel token. Compose quotes env-file text it cannot
+    /// parse, and this message is printed, logged and kept in the registry.
+    fn compose_error(compose_file: &Path, output: &std::process::Output) -> String {
+        let credentials =
+            fs::read(compose_file.with_file_name(".cloudflared.env")).unwrap_or_default();
+        let credentials = String::from_utf8_lossy(&credentials);
+        let compose = fs::read_to_string(compose_file).unwrap_or_default();
+        let public = format!("{} {compose}", compose_file.display());
+        // The quote can be any part of any line, with escapes, so look for the words in it. A real
+        // token is one long word. A word that the Compose file or its path has too is no secret.
+        let mut secrets: Vec<&str> = credentials
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric()))
+            .filter(|word| word.len() >= 8 && !public.contains(word))
+            .collect();
+        secrets.sort_by_key(|word| std::cmp::Reverse(word.len()));
+        secrets.iter().fold(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            |message, secret| message.replace(secret, "[REDACTED]"),
+        )
+    }
+
     fn down_project(&self, feature_dir: &Path, compose_file: &Path, project: &str) -> Result<()> {
         let compose_file = compose_file
             .to_str()
@@ -525,7 +548,7 @@ impl ComposeModule {
             tracing::warn!(
                 "Docker Compose down failed for '{}'; trying exact label cleanup: {}",
                 project,
-                String::from_utf8_lossy(&output.stderr).trim()
+                Self::compose_error(Path::new(compose_file), &output).trim()
             );
         }
         self.cleanup_project_resources(project)
@@ -679,10 +702,9 @@ impl Module for ComposeModule {
                 .map_err(|e| Error::validation(format!("Failed to validate compose: {}", e)))?;
 
             if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(Error::validation(format!(
                     "Docker Compose configuration is invalid: {}",
-                    stderr
+                    Self::compose_error(&compose_file, &output)
                 )));
             }
 

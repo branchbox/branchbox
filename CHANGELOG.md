@@ -163,6 +163,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now owner-only (0600) from creation, in an owner-only (0700) directory, and replaced
   atomically; a file an earlier version wrote world-readable is narrowed on the next write.
   Lines BranchBox does not manage are kept.
+- `feature start` checks the project's Compose configuration after it has written
+  `.devcontainer/.cloudflared.env`. A stack that requires that file no longer reports a failed
+  compose module, and no longer has `docker compose down --volumes` run on its project, on a first
+  start or on a `--reuse` start that lost the file. A file nobody provides, an unsupported key and
+  every other Compose error still fail the module; the database and specs modules now run anyway,
+  and the warning names the module that failed. Compose errors that quote a malformed tunnel token
+  show `[REDACTED]` in its place.
 
 #### macOS app
 

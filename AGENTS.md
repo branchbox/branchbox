@@ -120,7 +120,7 @@ Prefer the GitHub CLI (`gh pr create --fill`) for opening PRs after pushing the 
 ## Architecture Essentials
 
 ### Adapters vs Modules
-Adapters provide stack-specific behavior (Rails vs Node.js vs Generic), detecting project type via marker files and returning confidence scores 0-100. Modules are composable cross-cutting features (compose, database, tunnel, specs) that run during worktree lifecycle. Both use trait objects for polymorphism; adapters are detected once per workflow, while modules are detected and executed in dependency order via topological sort.
+Adapters provide stack-specific behavior (Rails vs Node.js vs Generic), detecting project type via marker files and returning confidence scores 0-100. Modules are composable cross-cutting features (compose, database, tunnel, specs) that run during worktree lifecycle. Both use trait objects for polymorphism; adapters are detected once per workflow, while modules are detected and executed in dependency order via topological sort. The exception is `feature start`, which holds the compose module back until the workflow has written `.devcontainer/.cloudflared.env`, because `docker compose config` refuses a missing `env_file`.
 
 ### State Management
 The `FeatureStateStore` tracks worktrees in `{repo_root}/.branchbox/registry.json`. Each entry carries `work_feature`, `branch_name`, `worktree_path`, `feature_url`, `status` (`active`, `degraded`, `failed_retained`, `orphaned`, `removed`), `created_at`, `updated_at`, plus optional runtime, tunnel, module and sync metadata.
