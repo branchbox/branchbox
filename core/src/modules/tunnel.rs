@@ -156,35 +156,20 @@ impl TunnelModule {
         client.ensure_cname_record(&self.feature_url, &self.base_domain, &provision.id)
     }
 
-    fn infer_base_domain(&self, hostname: &str) -> String {
-        hostname
-            .split_once('.')
-            .map(|(_, rest)| rest.to_string())
-            .unwrap_or_else(|| self.base_domain.clone())
+    /// A legacy token or APP_URL cannot authorize account-wide lookup or deletion by name.
+    pub(crate) fn check_legacy_cleanup(feature_dir: &Path) -> Result<()> {
+        let file = feature_dir.join(".devcontainer/.cloudflared.env");
+        match fs::symlink_metadata(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(Error::validation(
+                "Cannot rule out a legacy connector without a recorded tunnel ID. Restore its \
+                 descriptor or verify tunnel and DNS cleanup manually before removing local state",
+            )),
+        }
     }
 
     fn tunnel_token_from_env(&self) -> Option<String> {
         std::env::var("CLOUDFLARE_TUNNEL_TOKEN").ok()
-    }
-
-    fn find_feature_hostname(&self, feature_dir: &Path) -> Option<String> {
-        let env_candidate = feature_dir.join(".env");
-        if let Some(host) = Self::extract_env_var(&env_candidate, "APP_URL") {
-            return Some(host);
-        }
-
-        let cloudflared = feature_dir.join(".devcontainer/.cloudflared.env");
-        Self::extract_env_var(&cloudflared, "DEV_HOSTNAME")
-    }
-
-    fn extract_env_var(path: &Path, key: &str) -> Option<String> {
-        fs::read_to_string(path).ok().and_then(|content| {
-            content
-                .lines()
-                .find(|line| line.starts_with(key))
-                .and_then(|line| line.split('=').nth(1))
-                .map(|value| value.trim().trim_matches(['"', '\'']).to_string())
-        })
     }
 
     fn telemetry_enabled() -> bool {
@@ -371,65 +356,7 @@ impl Module for TunnelModule {
     }
 
     fn teardown(&self, _main_dir: &Path, feature_dir: &Path) -> Result<()> {
-        tracing::info!("Cleaning up Cloudflare tunnel...");
-
-        let feature_url = self.find_feature_hostname(feature_dir).unwrap_or_default();
-
-        if feature_url.is_empty() {
-            tracing::info!("No tunnel information found");
-            return Ok(());
-        }
-
-        let tunnel_name = feature_url.split('.').next().unwrap_or("");
-        tracing::info!("Tunnel name: {}", tunnel_name);
-        tracing::info!("Feature URL: {}", feature_url);
-
-        if self.cloudflare_api_key.is_some() && self.cloudflare_account_id.is_some() {
-            match self.build_client() {
-                Ok(client) => {
-                    match client.find_tunnel_by_name(tunnel_name) {
-                        Ok(Some(summary)) => match client.delete_tunnel(&summary.id) {
-                            Ok(_) => tracing::info!("Tunnel '{}' deleted via API", summary.name),
-                            Err(err) => tracing::warn!(
-                                "Failed to delete tunnel '{}': {}",
-                                summary.name,
-                                err
-                            ),
-                        },
-                        Ok(None) => {
-                            tracing::info!(
-                                "Tunnel '{}' not found (might already be removed)",
-                                tunnel_name
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!("Failed to look up tunnel '{}': {}", tunnel_name, err);
-                        }
-                    }
-
-                    let base_domain = self.infer_base_domain(&feature_url);
-                    match client.delete_dns_record(&feature_url, &base_domain) {
-                        Ok(true) => tracing::info!("DNS record {} removed", feature_url),
-                        Ok(false) => tracing::info!("DNS record {} not found", feature_url),
-                        Err(err) => tracing::warn!(
-                            "Failed to delete DNS record for {}: {}",
-                            feature_url,
-                            err
-                        ),
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "Failed to initialize Cloudflare client for teardown: {}",
-                        err
-                    );
-                }
-            }
-        } else {
-            tracing::info!("Skipping Cloudflare API cleanup (no credentials detected)");
-        }
-
-        Ok(())
+        Self::check_legacy_cleanup(feature_dir)
     }
 
     fn validate(&self, _main_dir: &Path, feature_dir: &Path) -> Result<()> {
@@ -546,80 +473,10 @@ mod tests {
     }
 
     #[test]
-    fn test_find_feature_hostname_from_env() {
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::write(
-            temp_dir.path().join(".env"),
-            "APP_URL=https://test.example.com\n",
-        )
-        .unwrap();
-
-        let module = TunnelModule::new();
-        let hostname = module.find_feature_hostname(temp_dir.path());
-        assert_eq!(hostname, Some("https://test.example.com".to_string()));
-    }
-
-    #[test]
-    fn test_find_feature_hostname_from_cloudflared() {
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(temp_dir.path().join(".devcontainer")).unwrap();
-        std::fs::write(
-            temp_dir.path().join(".devcontainer/.cloudflared.env"),
-            "DEV_HOSTNAME=test.example.com\n",
-        )
-        .unwrap();
-
-        let module = TunnelModule::new();
-        let hostname = module.find_feature_hostname(temp_dir.path());
-        assert_eq!(hostname, Some("test.example.com".to_string()));
-    }
-
-    #[test]
-    fn test_find_feature_hostname_none() {
-        let temp_dir = TempDir::new().unwrap();
-
-        let module = TunnelModule::new();
-        let hostname = module.find_feature_hostname(temp_dir.path());
-        assert_eq!(hostname, None);
-    }
-
-    #[test]
-    fn test_extract_env_var() {
-        let temp_dir = TempDir::new().unwrap();
-        let env_file = temp_dir.path().join(".env");
-        std::fs::write(&env_file, "FOO=bar\nBAZ=\"quoted\"\n").unwrap();
-
-        let value = TunnelModule::extract_env_var(&env_file, "FOO");
-        assert_eq!(value, Some("bar".to_string()));
-
-        let value = TunnelModule::extract_env_var(&env_file, "BAZ");
-        assert_eq!(value, Some("quoted".to_string()));
-
-        let value = TunnelModule::extract_env_var(&env_file, "MISSING");
-        assert_eq!(value, None);
-    }
-
-    #[test]
-    fn test_infer_base_domain() {
-        let module = TunnelModule {
-            enabled: false,
-            tunnel_name: String::new(),
-            feature_url: String::new(),
-            base_domain: "fallback.com".to_string(),
-            service_url: String::new(),
-            cloudflare_api_key: None,
-            cloudflare_account_id: None,
-        };
-
-        assert_eq!(
-            module.infer_base_domain("subdomain.example.com"),
-            "example.com"
-        );
-        assert_eq!(
-            module.infer_base_domain("deep.subdomain.example.com"),
-            "subdomain.example.com"
-        );
-        assert_eq!(module.infer_base_domain("simple"), "fallback.com");
+    fn legacy_does_not_treat_app_url_as_a_tunnel_identity() {
+        let temp = TempDir::new().unwrap();
+        fs::write(temp.path().join(".env"), "APP_URL=other.example.com").unwrap();
+        assert!(TunnelModule::check_legacy_cleanup(temp.path()).is_ok());
     }
 
     #[test]
@@ -704,8 +561,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn test_teardown_with_token() {
+    fn test_teardown_with_token_but_no_id_is_refused() {
         let main_dir = TempDir::new().unwrap();
         let feature_dir = main_dir.path().join("test-teardown");
         std::fs::create_dir_all(feature_dir.join(".devcontainer")).unwrap();
@@ -723,9 +579,12 @@ mod tests {
         let mut module = TunnelModule::new();
         module.init(main_dir.path(), &feature_dir).unwrap();
 
-        // Teardown should succeed
         let result = module.teardown(main_dir.path(), &feature_dir);
-        assert!(result.is_ok());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("recorded tunnel ID"));
+        assert!(feature_dir.join(".devcontainer/.cloudflared.env").is_file());
     }
 
     #[test]
