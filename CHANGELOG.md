@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### CLI and core
 
+- `tunnel remove` and `feature teardown` now preserve the worktree, token and registry
+  entry when Cloudflare cleanup cannot be verified. Restore the original account and zone
+  before retrying. Forced local removal records possible remote residue and blocks reopening
+  until cleanup is confirmed. Older tunnels without recorded ownership need manual verification.
 - Explicit managed v3 assignments can bind a fixed credential generation directory. Git/gh
   children resolve current material under a bounded operation lock; pending installations
   refuse operations, and only verified committed generations advance credential expiry.

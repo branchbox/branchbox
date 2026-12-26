@@ -556,6 +556,95 @@ fn tunnel_open_and_remove_json_payloads() {
     );
 }
 
+/// Closed configuration guarantees no client construction even if the host has credentials.
+#[test]
+fn tunnel_cleanup_failure_retains_retry_state_across_both_commands() {
+    let repo = init_test_repo();
+    start_minimal(&repo, "eta");
+    let disabled = branchbox_cmd!(repo.path())
+        .args(["config", "set", "tunnel.enabled", "false"])
+        .output()
+        .unwrap();
+    assert!(disabled.status.success());
+    let root = repo.path().canonicalize().unwrap();
+    let tree = root.parent().unwrap().join("eta");
+    let token = root.join(".branchbox/secure/tunnels/eta.env");
+    let env = tree.join(".devcontainer/.cloudflared.env");
+    for file in [&token, &env] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "TUNNEL_TOKEN=fixture-only\n").unwrap();
+    }
+    let path = root.join(".branchbox/registry.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    registry["features"][0]["tunnel"] = json!({
+        "provider":"cloudflared","status":"active","hostname":"eta.example.com",
+        "descriptor":{"tunnel_id":"abc","token_path":token,"tunnel_name":"branchbox-eta",
+            "cloudflare_scope":{"account_id":"acct","zone_id":"zone"}},
+        "last_updated":"2026-01-01T00:00:00Z"
+    });
+    let before = serde_json::to_vec_pretty(&registry).unwrap();
+    fs::write(&path, &before).unwrap();
+    for (args, code) in [
+        (
+            &["tunnel", "remove", "eta", "--json"][..],
+            "validation_failed",
+        ),
+        (
+            &["feature", "teardown", "eta", "--keep-branch", "--json"][..],
+            "teardown_refused",
+        ),
+    ] {
+        let output = branchbox_cmd!(repo.path()).args(args).output().unwrap();
+        let envelope = assert_envelope(&output, code);
+        assert!(envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("automation disabled"));
+        assert!(!stdout_of(&output).contains("fixture-only"));
+        assert!(!stderr_of(&output).contains("fixture-only"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        for file in [&env, &token] {
+            assert_eq!(
+                fs::read_to_string(file).unwrap(),
+                "TUNNEL_TOKEN=fixture-only\n"
+            );
+        }
+        assert!(tree.is_dir());
+    }
+    let forced = tunnel(&repo, &["remove", "eta", "--force", "--json"]);
+    assert!(forced.status.success());
+    let payload = assert_single_json(&forced);
+    assert!(payload["warnings"]
+        .to_string()
+        .contains("residue may remain"));
+    assert!(payload["updated_state"]["notes"]
+        .as_str()
+        .unwrap()
+        .contains("residue may remain"));
+    let pending = &payload["updated_state"];
+    assert_eq!(pending["cleanup_pending"], true);
+    assert_eq!(pending["descriptor"]["tunnel_id"], "abc");
+    assert_eq!(
+        pending["descriptor"]["cloudflare_scope"],
+        json!({"account_id":"acct","zone_id":"zone"})
+    );
+    assert!(pending["descriptor"].get("token_path").is_none());
+    let saved = fs::read(&path).unwrap();
+    for action in ["remove", "open"] {
+        let next = tunnel(&repo, &[action, "eta", "--json"]);
+        let envelope = assert_envelope(&next, "validation_failed");
+        assert!(envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(if action == "remove" {
+                "automation disabled"
+            } else {
+                "Unverified tunnel cleanup"
+            }));
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+}
+
 #[test]
 fn tunnel_refusals_print_envelopes() {
     let repo = init_test_repo();

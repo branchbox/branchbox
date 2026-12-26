@@ -314,6 +314,82 @@ impl ComposeModule {
         }
     }
 
+    /// Only a recorded feature with a verified Compose binding can stop its local connector.
+    pub(crate) fn stop_owned_cloudflared(
+        main: &Path,
+        workspace: &Path,
+        project: &str,
+    ) -> Result<()> {
+        let owner = Self::new().managed_cleanup_project(main, workspace, &BTreeSet::new())?;
+        if owner.as_deref() != Some(project) {
+            return Err(Error::validation(
+                "Active connector. Restore the recorded Compose identity and retry",
+            ));
+        }
+        let root = workspace.canonicalize()?;
+        Self::stop_one_connector(&root, project, |args| {
+            let failure = || {
+                Error::validation(
+                    "Cannot inspect or stop the recorded connector. Check Docker access and retry",
+                )
+            };
+            let output = Command::new("docker")
+                .args(args)
+                .output()
+                .map_err(|_| failure())?;
+            if !output.status.success() {
+                return Err(failure());
+            }
+            String::from_utf8(output.stdout).map_err(|_| failure())
+        })
+    }
+
+    fn stop_one_connector(
+        workspace: &Path,
+        project: &str,
+        mut run: impl FnMut(&[&str]) -> Result<String>,
+    ) -> Result<()> {
+        let ambiguous = || {
+            Error::validation("Active connector. No unique workspace-owned cloudflared service could be verified. Stop only its confirmed owner and retry")
+        };
+        let root = workspace.to_str().ok_or_else(ambiguous)?;
+        let filter = format!("label=com.docker.compose.project={project}");
+        // Select only the immutable container ID and ownership labels. Never inspect command or env.
+        let rows = run(&[
+            "ps",
+            "--no-trunc",
+            "--filter",
+            &filter,
+            "--filter",
+            "label=com.docker.compose.service=cloudflared",
+            "--format",
+            r#"[{{json .ID}},{{json .Image}},{{json (.Label "com.docker.compose.project")}},{{json (.Label "com.docker.compose.service")}},{{json (.Label "com.docker.compose.oneoff")}},{{json (.Label "devcontainer.local_folder")}},{{json (.Label "com.docker.compose.project.working_dir")}}]"#,
+        ])?;
+        let mut lines = rows.lines();
+        let [id, image, owner, service, oneoff, folder, directory]: [String; 7] =
+            serde_json::from_str(lines.next().ok_or_else(ambiguous)?).map_err(|_| ambiguous())?;
+        let image = image.split([':', '@']).next().unwrap_or_default();
+        let dir = Path::new(&directory);
+        if lines.next().is_some()
+            || id.len() != 64
+            || !id.bytes().all(|v| v.is_ascii_hexdigit())
+            || owner != project
+            || service != "cloudflared"
+            || !oneoff.eq_ignore_ascii_case("false")
+            || !matches!(
+                image,
+                "cloudflare/cloudflared" | "docker.io/cloudflare/cloudflared"
+            )
+            || (folder.is_empty() && directory.is_empty())
+            || (!folder.is_empty() && folder != root)
+            || (!directory.is_empty() && dir != workspace && dir != workspace.join(".devcontainer"))
+        {
+            return Err(ambiguous());
+        }
+        run(&["stop", &id])?;
+        Ok(())
+    }
+
     fn docker_output(args: &[&str], description: &str) -> Result<std::process::Output> {
         Command::new("docker")
             .args(args)
@@ -884,6 +960,51 @@ mod tests {
 
         let module = ComposeModule::new();
         assert!(module.detect(temp_dir.path()));
+    }
+
+    #[test]
+    fn stop_only_one_verified_connector_id() {
+        let id = "a".repeat(64);
+        let row = serde_json::json!([
+            id,
+            "cloudflare/cloudflared:stable",
+            "owner",
+            "cloudflared",
+            "False",
+            "/work/a",
+            "/work/a/.devcontainer"
+        ]);
+        let mut calls = Vec::new();
+        ComposeModule::stop_one_connector(Path::new("/work/a"), "owner", |args| {
+            calls.push(args.join(" "));
+            Ok(row.to_string())
+        })
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1], format!("stop {id}"));
+        let mut unsafe_rows = vec![String::new(), format!("{row}\n{row}"), "unknown".into()];
+        for (field, value) in [
+            (0, "short"),
+            (1, "foreign/image"),
+            (2, "other"),
+            (3, "app"),
+            (4, "True"),
+            (5, "/work/b"),
+            (6, "/work/b/.devcontainer"),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = serde_json::json!(value);
+            unsafe_rows.push(changed.to_string());
+        }
+        for rows in unsafe_rows {
+            assert!(
+                ComposeModule::stop_one_connector(Path::new("/work/a"), "owner", |args| {
+                    assert_eq!(args[0], "ps");
+                    Ok(rows.clone())
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]
