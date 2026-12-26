@@ -1443,18 +1443,24 @@ impl FeatureWorkflow {
         let mut completed_steps = Vec::new();
         let mut skip_modules = Vec::new();
         let mut tunnel_residue = None;
+        let mut removal_directory = None;
         if !in_guest_teardown {
             // One owner only. Never retry a failed descriptor by guessing a name from APP_URL.
             skip_modules.push("tunnel".to_string());
             let recorded = recorded_metadata.as_ref().and_then(|m| m.tunnel.as_ref());
-            let cleanup = if request.force_remove
-                && current.as_ref().is_some_and(|entry| {
-                    self.can_resume_after_tunnel_cleanup(entry, &worktree_path)
-                }) {
+            let retry = current
+                .as_ref()
+                .filter(|_| request.force_remove)
+                .and_then(|entry| self.resumable_directory(entry, &worktree_path));
+            let cleanup = if let Some(directory) = retry {
                 // Git can drop the worktree registration before failing to remove its directory.
                 // Resume only the local teardown. This path never authorizes tunnel operations.
+                removal_directory = Some(directory);
                 Ok(None)
             } else if let Some(previous) = recorded {
+                // tunnel_remove also checks that Git lists this exact linked worktree.
+                removal_directory = RemovalDirectory::read(&worktree_path)
+                    .filter(|_| self.links_into_repository(&worktree_path));
                 self.tunnel_remove(TunnelRemoveRequest {
                     work_feature: work_feature.clone(),
                     force: request.force_remove,
@@ -1722,6 +1728,9 @@ impl FeatureWorkflow {
             )?;
         }
 
+        if let Some(directory) = &removal_directory {
+            directory.recheck(&worktree_path)?;
+        }
         // The adapter cleanup deletes caches and build output (tmp/, build/, dist/…). It runs
         // only once the runtime is stopped and the worktree passed its last check, so a teardown
         // that stops keeps them, and nothing written meanwhile is deleted unseen.
@@ -1745,11 +1754,25 @@ impl FeatureWorkflow {
             } else {
                 RemovalForce::DiscardChanges
             };
+            if let Some(directory) = &removal_directory {
+                directory.recheck(&worktree_path)?;
+            }
             let removal = if in_guest_teardown {
                 self.git.remove_consumer_writable(&worktree_path)
             } else {
                 self.git.remove_worktree(&worktree_path, level)
             };
+            if let Some(directory) = removal_directory.as_ref().filter(|_| removal.is_err()) {
+                if worktree_path.try_exists()? {
+                    directory.recheck(&worktree_path)?;
+                    self.state.mutate(|registry| {
+                        registry
+                            .failed_removals
+                            .insert(work_feature.clone(), directory.clone());
+                        Ok(())
+                    })?;
+                }
+            }
             match removal {
                 Ok(_) => {
                     worktree_removed = true;
@@ -1757,6 +1780,9 @@ impl FeatureWorkflow {
                 Err(err) if request.force_remove => {
                     warnings.push(format!("Failed to remove worktree: {}", err));
                     if worktree_path.exists() {
+                        if let Some(directory) = &removal_directory {
+                            directory.recheck(&worktree_path)?;
+                        }
                         match fs::remove_dir_all(&worktree_path) {
                             Ok(_) => {
                                 worktree_removed = true;
@@ -1908,8 +1934,11 @@ impl FeatureWorkflow {
                     // What a forced teardown whose removal failed halfway leaves behind: the
                     // registered feature's folder, without its `.git` link. `git status` fails
                     // there, so only --force removes it (status_unavailable).
-                    let leftover = recorded.is_some()
-                        && fs::symlink_metadata(worktree_path.join(".git")).is_err();
+                    let leftover = recorded.is_some_and(|entry| {
+                        entry.worktree_path == worktree_path
+                            && (in_guest || self.surviving_removal_directory(&entry.work_feature, worktree_path).is_some())
+                            && matches!(fs::symlink_metadata(worktree_path.join(".git")), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                    });
                     if !leftover && !self.links_into_repository(worktree_path) {
                         not_a_worktree = Some(format!(
                             "git does not list it as a worktree of {}",
@@ -2315,21 +2344,29 @@ impl FeatureWorkflow {
         Ok(lock)
     }
 
-    fn can_resume_after_tunnel_cleanup(&self, entry: &FeatureMetadata, path: &Path) -> bool {
-        let Some(tunnel) = entry.tunnel.as_ref() else {
-            return false;
-        };
+    fn surviving_removal_directory(&self, feature: &str, path: &Path) -> Option<RemovalDirectory> {
+        let identity = RemovalDirectory::read(path)?;
+        let registry = self.state.load_registry().ok()?;
+        (registry.failed_removals.get(feature) == Some(&identity)).then_some(identity)
+    }
+
+    fn resumable_directory(
+        &self,
+        entry: &FeatureMetadata,
+        path: &Path,
+    ) -> Option<RemovalDirectory> {
+        let tunnel = entry.tunnel.as_ref()?;
+        let directory = self.surviving_removal_directory(&entry.work_feature, path)?;
         let secure = self.repo_root.join(".branchbox/secure");
         let tokens = secure.join("tunnels");
         let absent = |file: PathBuf| matches!(fs::symlink_metadata(file), Err(e) if e.kind() == io::ErrorKind::NotFound);
-        entry.worktree_path == path
+        let eligible = entry.worktree_path == path
             && entry.status != FeatureStatus::Removed
             && entry.removed_at.is_none()
             && tunnel.status == FeatureTunnelStatus::Disabled
             && tunnel.removed_at.is_some()
             && !tunnel.cleanup_pending
             && tunnel.descriptor.is_none()
-            && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
             && !path.join(".devcontainer").is_symlink()
             && absent(path.join(".git"))
             && !secure.is_symlink()
@@ -2339,7 +2376,8 @@ impl FeatureWorkflow {
             && matches!(
                 self.git.worktree_registration(path),
                 Ok(WorktreeRegistration::NotListed)
-            )
+            );
+        eligible.then_some(directory)
     }
 
     fn require_resolved_tunnel(
@@ -7821,11 +7859,51 @@ where
     }
 }
 
+/// A failed Git removal may leave the original directory without its Git link.
+/// Never grant recovery authority to a pathname or to a tunnel timestamp alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RemovalDirectory {
+    device: u64,
+    inode: u64,
+    birth: std::time::SystemTime,
+}
+
+impl RemovalDirectory {
+    #[cfg(unix)]
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if !metadata.is_dir() {
+            return None;
+        }
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            birth: metadata.created().ok()?,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn read(_path: &Path) -> Option<Self> {
+        None
+    }
+
+    fn recheck(&self, path: &Path) -> Result<()> {
+        if Self::read(path).as_ref() != Some(self) {
+            return Err(Error::validation(
+                "The worktree directory changed during teardown. Inspect it before retrying",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct FeatureRegistry {
     #[serde(deserialize_with = "deserialize_registry_version")]
     version: String,
     features: Vec<FeatureMetadata>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    failed_removals: BTreeMap<String, RemovalDirectory>,
 }
 
 impl Default for FeatureRegistry {
@@ -7833,6 +7911,7 @@ impl Default for FeatureRegistry {
         Self {
             version: STATE_VERSION.to_string(),
             features: Vec::new(),
+            failed_removals: BTreeMap::new(),
         }
     }
 }
@@ -8006,6 +8085,7 @@ impl FeatureStateStore {
     /// Mark `work_feature` removed. Returns whether the registry had an entry to update.
     fn record_teardown(&self, work_feature: &str) -> Result<bool> {
         self.mutate(|registry| {
+            registry.failed_removals.remove(work_feature);
             if let Some(existing) = registry
                 .features
                 .iter_mut()
@@ -8146,6 +8226,7 @@ impl FeatureStateStore {
 /// Insert `metadata` for a started feature, or replace the existing entry while keeping what the
 /// new record does not know yet (creation time, tunnel, sync and module history).
 fn upsert_started_feature(registry: &mut FeatureRegistry, mut metadata: FeatureMetadata) {
+    registry.failed_removals.remove(&metadata.work_feature);
     let now = metadata.updated_at;
 
     if let Some(existing) = registry
@@ -10094,6 +10175,81 @@ mod tests {
         let summary = workflow.teardown(delete_request("cleanup")).unwrap();
         assert!(summary.worktree_removed);
         assert!(!worktree.exists());
+    }
+
+    #[test]
+    fn direct_tunnel_removal_never_authorizes_deleting_a_replacement() {
+        let (_temp, repo) = nested_test_repo();
+        let workflow = FeatureWorkflow::new(&repo).unwrap();
+        let path = start_minimal(&workflow, "swapped", None);
+        workflow
+            .tunnel_remove(TunnelRemoveRequest {
+                work_feature: "swapped".into(),
+                force: false,
+            })
+            .unwrap();
+        workflow
+            .git
+            .remove_worktree(&path, RemovalForce::DiscardChanges)
+            .unwrap();
+        fs::create_dir_all(path.join("tmp")).unwrap();
+        let notes = path.join("tmp/notes");
+        fs::write(&notes, "keep me").unwrap();
+        let mut forced = delete_request("swapped");
+        forced.force_remove = true;
+        assert!(matches!(
+            workflow.teardown(forced),
+            Err(Error::TeardownRefused {
+                changed_anything: false,
+                ..
+            })
+        ));
+        assert_eq!(fs::read_to_string(notes).unwrap(), "keep me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_removal_retry_is_bound_to_the_surviving_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp, repo) = nested_test_repo();
+        let mut workflow = FeatureWorkflow::new(&repo).unwrap();
+        let path = start_minimal(&workflow, "surviving", None);
+        workflow.before_worktree_removal = Some(|worktree| {
+            fs::set_permissions(worktree.join(".vscode"), fs::Permissions::from_mode(0o555))
+                .unwrap();
+        });
+        let failed = workflow.teardown(delete_request("surviving"));
+        fs::set_permissions(path.join(".vscode"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(failed, Err(Error::TeardownRefused { .. })));
+        let retry = FeatureWorkflow::new(&repo).unwrap();
+        assert!(retry
+            .surviving_removal_directory("surviving", &path)
+            .is_some());
+        let original = repo.join("original");
+        fs::rename(&path, &original).unwrap();
+        fs::create_dir_all(path.join("tmp")).unwrap();
+        let notes = path.join("tmp/notes");
+        fs::write(&notes, "keep me").unwrap();
+        let mut forced = delete_request("surviving");
+        forced.force_remove = true;
+        assert!(matches!(
+            retry.teardown(forced.clone()),
+            Err(Error::TeardownRefused {
+                changed_anything: false,
+                ..
+            })
+        ));
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "keep me");
+        fs::rename(&path, repo.join("replacement")).unwrap();
+        fs::rename(original, &path).unwrap();
+        assert!(retry.teardown(forced).unwrap().worktree_removed);
+        assert!(retry
+            .state
+            .load_registry()
+            .unwrap()
+            .failed_removals
+            .is_empty());
     }
 
     #[cfg(unix)]
@@ -14128,6 +14284,7 @@ volumes:
             );
         }
 
+        #[cfg(unix)]
         #[test]
         fn partial_teardown_retry_requires_completed_cleanup_and_no_credentials() {
             let temp = TempDir::new().unwrap();
@@ -14139,10 +14296,23 @@ volumes:
             let mut tunnel = FeatureTunnelState::disabled(None, "disabled");
             entry.tunnel = Some(tunnel.clone());
             let eligible =
-                |entry: &FeatureMetadata| workflow.can_resume_after_tunnel_cleanup(entry, &path);
+                |entry: &FeatureMetadata| workflow.resumable_directory(entry, &path).is_some();
             assert!(!eligible(&entry));
             tunnel.removed_at = Some(Utc::now());
             entry.tunnel = Some(tunnel.clone());
+            assert!(
+                !eligible(&entry),
+                "a direct tunnel removal is not proof of a Git failure"
+            );
+            workflow
+                .state
+                .mutate(|registry| {
+                    registry
+                        .failed_removals
+                        .insert("remnant".into(), RemovalDirectory::read(&path).unwrap());
+                    Ok(())
+                })
+                .unwrap();
             assert!(eligible(&entry));
             entry.tunnel.as_mut().unwrap().status = FeatureTunnelStatus::Active;
             assert!(!eligible(&entry));
@@ -14166,11 +14336,8 @@ volumes:
                 fs::remove_file(file).unwrap();
             }
             assert!(eligible(&entry));
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(path.join("missing"), path.join(".git")).unwrap();
-                assert!(!eligible(&entry));
-            }
+            std::os::unix::fs::symlink(path.join("missing"), path.join(".git")).unwrap();
+            assert!(!eligible(&entry));
         }
 
         #[test]
