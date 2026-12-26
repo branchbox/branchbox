@@ -1427,11 +1427,11 @@ impl FeatureWorkflow {
 
         let work_feature = request.work_feature.clone();
         let _tunnel_lock = self.lock_tunnel(&work_feature)?;
-        if self
-            .state
-            .get_feature(&work_feature)?
-            .and_then(|m| m.tunnel)
-            != recorded_metadata.as_ref().and_then(|m| m.tunnel.clone())
+        let current = self.state.get_feature(&work_feature)?;
+        if current.as_ref().map(|m| (&m.worktree_path, &m.tunnel))
+            != recorded_metadata
+                .as_ref()
+                .map(|m| (&m.worktree_path, &m.tunnel))
         {
             return Err(Error::validation(
                 "Tunnel state changed while planning teardown. Review this feature and retry",
@@ -1447,7 +1447,14 @@ impl FeatureWorkflow {
             // One owner only. Never retry a failed descriptor by guessing a name from APP_URL.
             skip_modules.push("tunnel".to_string());
             let recorded = recorded_metadata.as_ref().and_then(|m| m.tunnel.as_ref());
-            let cleanup = if let Some(previous) = recorded {
+            let cleanup = if request.force_remove
+                && current.as_ref().is_some_and(|entry| {
+                    self.can_resume_after_tunnel_cleanup(entry, &worktree_path)
+                }) {
+                // Git can drop the worktree registration before failing to remove its directory.
+                // Resume only the local teardown. This path never authorizes tunnel operations.
+                Ok(None)
+            } else if let Some(previous) = recorded {
                 self.tunnel_remove(TunnelRemoveRequest {
                     work_feature: work_feature.clone(),
                     force: request.force_remove,
@@ -2306,6 +2313,33 @@ impl FeatureWorkflow {
             ));
         }
         Ok(lock)
+    }
+
+    fn can_resume_after_tunnel_cleanup(&self, entry: &FeatureMetadata, path: &Path) -> bool {
+        let Some(tunnel) = entry.tunnel.as_ref() else {
+            return false;
+        };
+        let secure = self.repo_root.join(".branchbox/secure");
+        let tokens = secure.join("tunnels");
+        let absent = |file: PathBuf| matches!(fs::symlink_metadata(file), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        entry.worktree_path == path
+            && entry.status != FeatureStatus::Removed
+            && entry.removed_at.is_none()
+            && tunnel.status == FeatureTunnelStatus::Disabled
+            && tunnel.removed_at.is_some()
+            && !tunnel.cleanup_pending
+            && tunnel.descriptor.is_none()
+            && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+            && !path.join(".devcontainer").is_symlink()
+            && absent(path.join(".git"))
+            && !secure.is_symlink()
+            && !tokens.is_symlink()
+            && absent(tokens.join(format!("{}.env", entry.work_feature)))
+            && modules::TunnelModule::check_legacy_cleanup(path).is_ok()
+            && matches!(
+                self.git.worktree_registration(path),
+                Ok(WorktreeRegistration::NotListed)
+            )
     }
 
     fn require_resolved_tunnel(
@@ -14092,6 +14126,51 @@ volumes:
                 store.get_feature("alpha").unwrap().unwrap().status,
                 FeatureStatus::Removed
             );
+        }
+
+        #[test]
+        fn partial_teardown_retry_requires_completed_cleanup_and_no_credentials() {
+            let temp = TempDir::new().unwrap();
+            let repo = nested_test_repo(&temp);
+            let workflow = FeatureWorkflow::new(&repo).unwrap();
+            let path = workflow.worktree_path("remnant").unwrap();
+            fs::create_dir(&path).unwrap();
+            let mut entry = sample_metadata(path.parent().unwrap(), "remnant");
+            let mut tunnel = FeatureTunnelState::disabled(None, "disabled");
+            entry.tunnel = Some(tunnel.clone());
+            let eligible =
+                |entry: &FeatureMetadata| workflow.can_resume_after_tunnel_cleanup(entry, &path);
+            assert!(!eligible(&entry));
+            tunnel.removed_at = Some(Utc::now());
+            entry.tunnel = Some(tunnel.clone());
+            assert!(eligible(&entry));
+            entry.tunnel.as_mut().unwrap().status = FeatureTunnelStatus::Active;
+            assert!(!eligible(&entry));
+            entry.tunnel = Some(tunnel.clone());
+            entry.tunnel.as_mut().unwrap().cleanup_pending = true;
+            assert!(!eligible(&entry));
+            entry.tunnel = Some(tunnel.clone());
+            entry.tunnel.as_mut().unwrap().descriptor =
+                Some(serde_json::from_str(r#"{"tunnel_id":"legacy"}"#).unwrap());
+            assert!(!eligible(&entry));
+            entry.tunnel = Some(tunnel);
+            let mut changed = entry.clone();
+            changed.worktree_path = repo.clone();
+            assert!(!eligible(&changed));
+            let token = repo.join(".branchbox/secure/tunnels/remnant.env");
+            let connector = path.join(".devcontainer/.cloudflared.env");
+            for file in [token, connector, path.join(".git")] {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, "fixture").unwrap();
+                assert!(!eligible(&entry));
+                fs::remove_file(file).unwrap();
+            }
+            assert!(eligible(&entry));
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(path.join("missing"), path.join(".git")).unwrap();
+                assert!(!eligible(&entry));
+            }
         }
 
         #[test]
