@@ -394,6 +394,8 @@ pub struct TunnelRemoveRequest {
 #[derive(Debug)]
 pub struct TunnelRemoveSummary {
     pub work_feature: String,
+    /// Present only when forced local removal could not confirm provider cleanup.
+    pub provider_residue: Option<String>,
     pub previous_state: Option<FeatureTunnelState>,
     pub updated_state: Option<FeatureTunnelState>,
     pub warnings: Vec<String>,
@@ -455,6 +457,16 @@ impl FeatureWorkflow {
         self.ensure_host_environment()?;
 
         let work_feature = self.resolve_work_feature(&request)?;
+        let _tunnel_lock = self.lock_tunnel(&work_feature)?;
+        let previous = self.state.get_feature(&work_feature)?;
+        // An explicit token-only reuse creates no authority to delete a provider resource.
+        let reuse_external = request.reuse_existing
+            && std::env::var("CLOUDFLARE_TUNNEL_TOKEN").is_ok_and(|value| !value.trim().is_empty());
+        Self::require_resolved_tunnel(previous.as_ref(), reuse_external)?;
+        let owned_tunnel = previous
+            .as_ref()
+            .and_then(|m| m.tunnel.as_ref())
+            .filter(|t| t.descriptor.is_some());
         let config = BranchBoxConfig::load(&self.repo_root).unwrap_or_default();
         let runtime_kind = request.runtime.unwrap_or(config.runtime.provider);
         match (runtime_kind, request.runtime_manifest.as_deref()) {
@@ -974,6 +986,7 @@ impl FeatureWorkflow {
                     service_url: published_ports
                         .first()
                         .map(|port| format!("http://127.0.0.1:{}", port.host)),
+                    cleanup_pending: false,
                     status: FeatureTunnelStatus::Pending,
                     descriptor: None,
                     instructions: None,
@@ -989,11 +1002,19 @@ impl FeatureWorkflow {
         } else {
             self.prepare_tunnel_state(
                 skip_tunnel_provisioning,
+                owned_tunnel.is_some(),
                 &work_feature,
                 &worktree_path,
                 feature_url.as_deref(),
                 &service_url_for_tunnel,
             )?
+        };
+        // A skipped or manual reuse must not erase the original teardown identity.
+        let tunnel_state = match owned_tunnel {
+            Some(previous) if tunnel_state.as_ref().is_none_or(|t| t.descriptor.is_none()) => {
+                Some(previous.clone())
+            }
+            _ => tunnel_state,
         };
         if !tunnel_warnings.is_empty() {
             warnings.append(&mut tunnel_warnings);
@@ -1034,7 +1055,9 @@ impl FeatureWorkflow {
                 metadata
             }
             Err(err) => {
-                self.rollback_prepared_tunnel(tunnel_state.as_ref());
+                if owned_tunnel.is_none() {
+                    self.rollback_prepared_tunnel(tunnel_state.as_ref());
+                }
                 if runtime_kind == RuntimeProviderKind::InGuest {
                     self.cleanup_failed_in_guest_worktree(
                         &worktree_path,
@@ -1156,7 +1179,9 @@ impl FeatureWorkflow {
                     cleanup_err
                 ),
             }
-            self.rollback_prepared_tunnel(tunnel_state.as_ref());
+            if owned_tunnel.is_none() {
+                self.rollback_prepared_tunnel(tunnel_state.as_ref());
+            }
             if runtime_kind == RuntimeProviderKind::InGuest {
                 self.cleanup_failed_in_guest_worktree(
                     &worktree_path,
@@ -1401,7 +1426,78 @@ impl FeatureWorkflow {
         }
 
         let work_feature = request.work_feature.clone();
+        let _tunnel_lock = self.lock_tunnel(&work_feature)?;
+        if self
+            .state
+            .get_feature(&work_feature)?
+            .and_then(|m| m.tunnel)
+            != recorded_metadata.as_ref().and_then(|m| m.tunnel.clone())
+        {
+            return Err(Error::validation(
+                "Tunnel state changed while planning teardown. Review this feature and retry",
+            ));
+        }
         let discard = discards_changes(&request, &options);
+
+        let mut warnings = Vec::new();
+        let mut completed_steps = Vec::new();
+        let mut skip_modules = Vec::new();
+        let mut tunnel_residue = None;
+        if !in_guest_teardown {
+            // One owner only. Never retry a failed descriptor by guessing a name from APP_URL.
+            skip_modules.push("tunnel".to_string());
+            let recorded = recorded_metadata.as_ref().and_then(|m| m.tunnel.as_ref());
+            let cleanup = if let Some(previous) = recorded {
+                self.tunnel_remove(TunnelRemoveRequest {
+                    work_feature: work_feature.clone(),
+                    force: request.force_remove,
+                })
+                .map(|result| {
+                    if result.provider_residue.is_none() && previous.descriptor.is_some() {
+                        completed_steps.push("Removed the feature tunnel".to_string());
+                    }
+                    warnings.extend(result.warnings);
+                    result.provider_residue
+                })
+            } else {
+                modules::TunnelModule::check_legacy_cleanup(&worktree_path).map(|_| None)
+            };
+            match cleanup {
+                Ok(residue) => tunnel_residue = residue,
+                Err(err) if request.force_remove && recorded.is_none() => {
+                    let warning =
+                        format!("Forced local teardown. Tunnel or DNS residue may remain: {err}");
+                    // Even a legacy-only failure needs a durable marker before discarding the worktree.
+                    self.state.update_feature(&work_feature, |entry| {
+                        let tunnel = entry
+                            .tunnel
+                            .get_or_insert_with(|| FeatureTunnelState::disabled(None, &warning));
+                        tunnel.cleanup_pending = true;
+                        tunnel.notes = Some(warning.clone());
+                    }).map_err(|_| Error::validation("Cannot record unresolved tunnel cleanup. Restore the feature registry or verify external cleanup before forcing teardown"))?;
+                    warnings.push(warning.clone());
+                    tunnel_residue = Some(warning);
+                }
+                Err(err) => {
+                    // Stop before module, spec, runtime, registry or worktree cleanup.
+                    let cause = err.to_string();
+                    let mut stopped = plan.clone();
+                    stopped.blockers = vec![Blocker::RuntimeCleanupFailed {
+                        message: format!(
+                            "Tunnel cleanup unverified. {cause}. Check provider state and retry. \
+                             --force may leave remote resources."
+                        ),
+                        cause,
+                        override_hint: "--force".into(),
+                    }];
+                    return Err(if recorded.and_then(|t| t.descriptor.as_ref()).is_some() {
+                        stopped.into_stopped(completed_steps)
+                    } else {
+                        stopped.into_refusal()
+                    });
+                }
+            }
+        }
 
         if request.telemetry {
             std::env::set_var("BRANCHBOX_EMIT_TELEMETRY", "1");
@@ -1414,24 +1510,6 @@ impl FeatureWorkflow {
             std::env::set_var("BRANCHBOX_COMPLETE_SPEC", "1");
         } else {
             std::env::remove_var("BRANCHBOX_COMPLETE_SPEC");
-        }
-
-        let mut warnings = Vec::new();
-        let mut completed_steps = Vec::new();
-        let mut skip_modules: Vec<String> = Vec::new();
-
-        if !in_guest_teardown && recorded_metadata.is_some() {
-            match self.tunnel_remove(TunnelRemoveRequest {
-                work_feature: work_feature.clone(),
-                force: request.force_remove,
-            }) {
-                Ok(summary) => {
-                    warnings.extend(summary.warnings);
-                    skip_modules.push("tunnel".to_string());
-                    completed_steps.push("Removed the feature tunnel".to_string());
-                }
-                Err(err) => warnings.push(format!("Automated tunnel teardown failed: {}", err)),
-            }
         }
 
         let modules::ModulePlan {
@@ -1555,6 +1633,14 @@ impl FeatureWorkflow {
             runtime_teardown.residue.push(runtime::RuntimeResidue {
                 kind: "module-teardown-error".to_string(),
                 identifiers: vec![format!("{}: {}", report.name, report.errors.join("; "))],
+            });
+        }
+        if let Some(warning) = tunnel_residue {
+            runtime_teardown.verified = false;
+            runtime_teardown.residue_free = false;
+            runtime_teardown.residue.push(runtime::RuntimeResidue {
+                kind: "tunnel-cleanup-unverified".into(),
+                identifiers: vec![warning],
             });
         }
         if runtime_teardown.verified && runtime_teardown.residue_free {
@@ -2199,14 +2285,63 @@ impl FeatureWorkflow {
         provider.dispatch_tool_request(&metadata.runtime, lease_id, request_id)
     }
 
+    /// Serialize provisioning, local credential cleanup and feature teardown under one name.
+    /// The registry lock remains short-lived. Reentrant acquisition covers nested tunnel_remove.
+    fn lock_tunnel(&self, name: &str) -> Result<atomic_fs::StateDirLock> {
+        if !naming::validate_work_feature(name) {
+            return Err(Error::InvalidFeatureName(name.into()));
+        }
+        let root = self.repo_root.join(".branchbox");
+        let locks = root.join("tunnel-locks");
+        let dir = locks.join(name);
+        if root.is_symlink() || locks.is_symlink() || dir.is_symlink() {
+            return Err(Error::validation(
+                "Refusing a redirected feature lock directory",
+            ));
+        }
+        let lock = atomic_fs::lock_state_dir(&dir, atomic_fs::LOCK_TIMEOUT)?;
+        if !lock.is_held() {
+            return Err(Error::validation(
+                "Cannot lock this feature for safe tunnel cleanup",
+            ));
+        }
+        Ok(lock)
+    }
+
+    fn require_resolved_tunnel(
+        metadata: Option<&FeatureMetadata>,
+        reuse_external: bool,
+    ) -> Result<()> {
+        if let Some(tunnel) = metadata.and_then(|m| m.tunnel.as_ref()) {
+            if tunnel.cleanup_pending
+                || tunnel
+                    .descriptor
+                    .as_ref()
+                    .is_some_and(|d| d.cloudflare_scope.is_none() || d.tunnel_id.is_none())
+                || (!reuse_external
+                    && tunnel.provider == "cloudflared"
+                    && tunnel.descriptor.is_none()
+                    && matches!(
+                        tunnel.status,
+                        FeatureTunnelStatus::Active | FeatureTunnelStatus::Pending
+                    ))
+            {
+                return Err(Error::validation("Unverified tunnel cleanup or ownership. Restore the original scope and finish tunnel removal before reopening"));
+            }
+        }
+        Ok(())
+    }
+
     /// Open (provision) a tunnel for an existing feature.
     pub fn tunnel_open(&self, request: TunnelOpenRequest) -> Result<TunnelOpenSummary> {
+        let _tunnel_lock = self.lock_tunnel(&request.work_feature)?;
         let mut warnings = Vec::new();
         let metadata = self
             .state
             .get_feature(&request.work_feature)?
             .ok_or_else(|| self.state.feature_not_found(&request.work_feature))?;
 
+        Self::require_resolved_tunnel(Some(&metadata), false)?;
         if metadata.status == FeatureStatus::Removed {
             return Err(Error::validation(format!(
                 "Feature '{}' has been removed. Recreate the feature before provisioning a tunnel.",
@@ -2302,6 +2437,7 @@ impl FeatureWorkflow {
 
     /// Remove tunnel metadata (and attempt teardown) for a feature.
     pub fn tunnel_remove(&self, request: TunnelRemoveRequest) -> Result<TunnelRemoveSummary> {
+        let _tunnel_lock = self.lock_tunnel(&request.work_feature)?;
         let mut warnings = Vec::new();
         let metadata = self
             .state
@@ -2309,46 +2445,145 @@ impl FeatureWorkflow {
             .ok_or_else(|| self.state.feature_not_found(&request.work_feature))?;
 
         let previous_state = metadata.tunnel.clone();
-        if previous_state.is_none() {
-            return Err(Error::validation(format!(
+        let state = previous_state.as_ref().ok_or_else(|| {
+            Error::validation(format!(
                 "Feature '{}' has no tunnel metadata recorded",
                 request.work_feature
-            )));
+            ))
+        })?;
+        let expected = self.worktree_path(&request.work_feature)?;
+        if !naming::validate_work_feature(&request.work_feature)
+            || (expected.try_exists()?
+                && !matches!(
+                    self.git.worktree_registration(&expected)?,
+                    WorktreeRegistration::Linked { .. }
+                ))
+            || metadata.worktree_path != expected
+            || expected.is_symlink()
+            || expected.join(".devcontainer").is_symlink()
+        {
+            return Err(Error::validation(
+                "Tunnel worktree identity does not match the recorded feature. \
+                 Restore its linked worktree before retrying",
+            ));
         }
 
-        let mut config = BranchBoxConfig::load(&self.repo_root)?;
-        config.tunnel.ensure_defaults();
-
-        if let Some(ref tunnel_state) = previous_state {
-            if let Some(ref descriptor) = tunnel_state.descriptor {
-                let runtime_descriptor =
-                    self.stored_descriptor_to_runtime(tunnel_state, descriptor);
-                if let Err(err) = self.invoke_tunnel_teardown(
-                    &tunnel_state.provider,
-                    &runtime_descriptor,
-                    &config,
-                ) {
-                    if request.force {
-                        warnings.push(format!(
-                            "Failed to tear down tunnel via provider '{}': {}",
-                            tunnel_state.provider, err
+        let cleanup = if let Some(descriptor) = &state.descriptor {
+            // Never let an arbitrary registry path authorize deletion of a local file.
+            let owned_token = self
+                .repo_root
+                .join(".branchbox/secure/tunnels")
+                .join(format!("{}.env", request.work_feature));
+            if descriptor.token_path.as_ref().is_some_and(|path| {
+                path != &owned_token
+                    || self.repo_root.join(".branchbox").is_symlink()
+                    || self.repo_root.join(".branchbox/secure").is_symlink()
+                    || self
+                        .repo_root
+                        .join(".branchbox/secure/tunnels")
+                        .is_symlink()
+            }) {
+                return Err(Error::validation(
+                    "Unverified stored token path. Restore this feature's token location and retry",
+                ));
+            }
+            let runtime_descriptor = self.stored_descriptor_to_runtime(state, descriptor);
+            BranchBoxConfig::load(&self.repo_root)
+                .map_err(|_| {
+                    Error::validation("Restore the project tunnel configuration and retry")
+                })
+                .and_then(|mut config| {
+                    config.tunnel.ensure_defaults();
+                    if !config.tunnel.enabled {
+                        return Err(Error::validation(
+                            "Tunnel automation disabled. Restore configuration and retry",
                         ));
-                    } else {
-                        return Err(err);
                     }
-                }
+                    self.invoke_tunnel_teardown(
+                        &state.provider,
+                        &runtime_descriptor,
+                        &config,
+                        (!state.cleanup_pending).then_some(&metadata),
+                    )
+                })
+        } else if state.cleanup_pending
+            || matches!(
+                state.status,
+                FeatureTunnelStatus::Active | FeatureTunnelStatus::Pending
+            )
+        {
+            Err(Error::validation(
+                "No recorded tunnel ID for this connector. Restore its descriptor or verify \
+                 external cleanup before forcing local removal",
+            ))
+        } else {
+            warnings.push("Tunnel descriptor missing; skipping provider teardown".to_string());
+            modules::TunnelModule::check_legacy_cleanup(&expected)
+        };
+        // A partial provider failure must never turn into ordinary local success.
+        let provider_residue = match cleanup {
+            Ok(()) => None,
+            Err(err) if request.force => {
+                let warning =
+                    format!("Forced local removal. Tunnel or DNS residue may remain: {err}");
+                warnings.push(warning.clone());
+                Some(warning)
+            }
+            Err(err) => return Err(err),
+        };
 
-                if let Some(path) = descriptor.token_path.as_ref() {
-                    if let Err(err) = fs::remove_file(path) {
-                        warnings.push(format!(
-                            "Failed to remove stored tunnel token {}: {}",
-                            path.display(),
-                            err
-                        ));
-                    }
+        let now = Utc::now();
+        let mut updated_state = state.clone();
+        updated_state.status = FeatureTunnelStatus::Disabled;
+        updated_state.instructions = None;
+        updated_state.cleanup_pending = provider_residue.is_some();
+        if updated_state.cleanup_pending {
+            // Retain only remote identity. A retry must never unlink a replacement token.
+            if let Some(descriptor) = updated_state.descriptor.as_mut() {
+                descriptor.token_path = None;
+            }
+        } else {
+            updated_state.descriptor = None;
+        }
+        updated_state.notes = Some(
+            provider_residue
+                .clone()
+                .unwrap_or_else(|| "Tunnel removed via CLI".to_string()),
+        );
+        updated_state.last_updated = now;
+        updated_state.removed_at = Some(now);
+
+        // Commit under the normal registry lock before discarding local retry credentials.
+        // Recheck the original descriptor so an intervening change aborts local cleanup.
+        let updated = self.state.mutate(|registry| {
+            let feature = registry.features.iter_mut()
+                .find(|f| f.work_feature == metadata.work_feature)
+                .ok_or_else(|| self.state.feature_not_found(&metadata.work_feature))?;
+            if feature.tunnel != previous_state || feature.worktree_path != expected
+                || feature.updated_at != metadata.updated_at {
+                return Err(Error::validation(
+                    "Tunnel state changed during cleanup. Inspect the current feature before retrying",
+                ));
+            }
+            feature.tunnel = Some(updated_state);
+            feature.updated_at = now;
+            Ok(feature.clone())
+        })?;
+
+        if let Some(path) = state
+            .descriptor
+            .as_ref()
+            .filter(|_| !state.cleanup_pending)
+            .and_then(|d| d.token_path.as_ref())
+        {
+            if let Err(err) = fs::remove_file(path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    warnings.push(format!(
+                        "Failed to remove stored tunnel token {}: {}",
+                        path.display(),
+                        err
+                    ));
                 }
-            } else {
-                warnings.push("Tunnel descriptor missing; skipping provider teardown".to_string());
             }
         }
 
@@ -2356,7 +2591,7 @@ impl FeatureWorkflow {
             .worktree_path
             .join(".devcontainer")
             .join(".cloudflared.env");
-        if env_file.exists() {
+        if !state.cleanup_pending && env_file.exists() {
             if let Err(err) = fs::remove_file(&env_file) {
                 warnings.push(format!(
                     "Failed to remove tunnel environment file {}: {}",
@@ -2366,24 +2601,9 @@ impl FeatureWorkflow {
             }
         }
 
-        let now = Utc::now();
-        let mut updated_state = previous_state.clone().unwrap();
-        updated_state.status = FeatureTunnelStatus::Disabled;
-        updated_state.instructions = None;
-        updated_state.descriptor = None;
-        updated_state.notes = Some("Tunnel removed via CLI".to_string());
-        updated_state.last_updated = now;
-        updated_state.removed_at = Some(now);
-
-        let updated = self
-            .state
-            .update_feature(&metadata.work_feature, |feature| {
-                feature.tunnel = Some(updated_state.clone());
-                feature.updated_at = now;
-            })?;
-
         Ok(TunnelRemoveSummary {
             work_feature: updated.work_feature,
+            provider_residue,
             previous_state,
             updated_state: updated.tunnel.clone(),
             warnings,
@@ -3207,6 +3427,7 @@ impl FeatureWorkflow {
     fn prepare_tunnel_state(
         &self,
         skip_tunnel: bool,
+        reusing_owned: bool,
         work_feature: &str,
         feature_dir: &Path,
         hostname: Option<&str>,
@@ -3250,7 +3471,8 @@ impl FeatureWorkflow {
             .unwrap_or_else(|| "cloudflared".to_string());
 
         // Check if cloudflared is configured (via env var or config file) before checking hostname
-        let has_env_token = provider_name.eq_ignore_ascii_case("cloudflared")
+        let has_env_token = !reusing_owned
+            && provider_name.eq_ignore_ascii_case("cloudflared")
             && std::env::var("CLOUDFLARE_TUNNEL_TOKEN")
                 .map(|t| !t.trim().is_empty())
                 .unwrap_or(false);
@@ -3307,6 +3529,7 @@ impl FeatureWorkflow {
                 provider: provider_name.clone(),
                 hostname: Some(hostname.to_string()),
                 service_url: Some(service_url.to_string()),
+                cleanup_pending: false,
                 status: FeatureTunnelStatus::Active,
                 descriptor: None,
                 instructions: None,
@@ -3361,7 +3584,8 @@ impl FeatureWorkflow {
             return;
         };
         let runtime_descriptor = self.stored_descriptor_to_runtime(state, descriptor);
-        if let Err(err) = self.invoke_tunnel_teardown(&state.provider, &runtime_descriptor, &config)
+        if let Err(err) =
+            self.invoke_tunnel_teardown(&state.provider, &runtime_descriptor, &config, None)
         {
             tracing::warn!("Failed to roll back tunnel after environment startup failure: {err}");
         }
@@ -3512,7 +3736,16 @@ impl FeatureWorkflow {
                     service_url,
                 };
 
-                match provider.provision(&intent) {
+                let original = self
+                    .state
+                    .get_feature(work_feature)?
+                    .and_then(|feature| feature.tunnel)
+                    .and_then(|t| {
+                        t.descriptor
+                            .as_ref()
+                            .map(|d| self.stored_descriptor_to_runtime(&t, d))
+                    });
+                match provider.provision_bound(&intent, original.as_ref()) {
                     Ok(ProvisioningOutcome::Automated { descriptor, token }) => {
                         let state = FeatureTunnelState::automated(
                             descriptor,
@@ -3540,6 +3773,7 @@ impl FeatureWorkflow {
                             FeatureTunnelState::disabled(Some(provider.name().to_string()), reason);
                         Ok((state, warnings, None))
                     }
+                    Err(err) if original.is_some() => Err(err),
                     Err(err) => {
                         warnings.push(format!(
                             "Tunnel provider error ({}): {}",
@@ -3576,6 +3810,7 @@ impl FeatureWorkflow {
         provider_name: &str,
         descriptor: &TunnelDescriptor,
         config: &BranchBoxConfig,
+        feature: Option<&FeatureMetadata>,
     ) -> Result<()> {
         match provider_name {
             "cloudflared" => {
@@ -3586,12 +3821,29 @@ impl FeatureWorkflow {
                     .clone()
                     .unwrap_or_default();
                 let provider = CloudflaredProvider::new(&provider_config, &self.repo_root);
-                provider.teardown(descriptor)
+                let Some(feature) = feature else {
+                    return provider.teardown(descriptor);
+                };
+                provider.teardown_with_connector(descriptor, || {
+                    let project = feature
+                        .compose_project_name
+                        .as_deref()
+                        .filter(|_| feature.runtime.provider == RuntimeProviderKind::Container)
+                        .ok_or_else(|| {
+                            Error::validation(
+                                "Active connector. Confirm its owner and stop it before retrying",
+                            )
+                        })?;
+                    modules::ComposeModule::stop_owned_cloudflared(
+                        &self.repo_root,
+                        &feature.worktree_path,
+                        project,
+                    )
+                })
             }
-            _ => Err(Error::validation(format!(
-                "Unsupported tunnel provider '{}'",
-                provider_name
-            ))),
+            _ => Err(Error::validation(
+                "Unsupported recorded tunnel provider. Restore its configuration and retry",
+            )),
         }
     }
 
@@ -3606,6 +3858,7 @@ impl FeatureWorkflow {
             tunnel_id: stored.tunnel_id.clone(),
             hostname: tunnel.hostname.clone().unwrap_or_default(),
             token_path: stored.token_path.clone(),
+            cloudflare_scope: stored.cloudflare_scope.clone(),
         }
     }
 
@@ -7249,8 +7502,10 @@ impl fmt::Display for FeatureTunnelStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredTunnelDescriptor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_scope: Option<crate::cloudflare::CloudflareScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7259,8 +7514,11 @@ pub struct StoredTunnelDescriptor {
     pub token_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FeatureTunnelState {
+    /// A local force removed credentials before the provider confirmed cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_pending: bool,
     pub provider: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
@@ -7291,6 +7549,7 @@ impl FeatureTunnelState {
             provider: provider.into(),
             hostname,
             service_url,
+            cleanup_pending: false,
             status: FeatureTunnelStatus::Manual,
             descriptor: None,
             instructions: if steps.is_empty() { None } else { Some(steps) },
@@ -7305,6 +7564,7 @@ impl FeatureTunnelState {
             provider: provider.unwrap_or_else(|| "manual".to_string()),
             hostname: None,
             service_url: None,
+            cleanup_pending: false,
             status: FeatureTunnelStatus::Disabled,
             descriptor: None,
             instructions: None,
@@ -7319,8 +7579,10 @@ impl FeatureTunnelState {
             provider: descriptor.provider.clone(),
             hostname: Some(descriptor.hostname.clone()),
             service_url,
+            cleanup_pending: false,
             status: FeatureTunnelStatus::Pending,
             descriptor: Some(StoredTunnelDescriptor {
+                cloudflare_scope: descriptor.cloudflare_scope.clone(),
                 tunnel_name: descriptor.tunnel_name.clone(),
                 tunnel_id: descriptor.tunnel_id.clone(),
                 token_path: descriptor.token_path.clone(),
@@ -7724,7 +7986,9 @@ impl FeatureStateStore {
                     tunnel.status = FeatureTunnelStatus::Disabled;
                     tunnel.last_updated = now;
                     tunnel.removed_at = Some(now);
-                    tunnel.descriptor = None;
+                    if !tunnel.cleanup_pending {
+                        tunnel.descriptor = None;
+                    }
                     tunnel.instructions = None;
                     if tunnel.notes.is_none() {
                         tunnel.notes = Some("Tunnel removed during teardown".to_string());
@@ -13828,6 +14092,35 @@ volumes:
                 store.get_feature("alpha").unwrap().unwrap().status,
                 FeatureStatus::Removed
             );
+        }
+
+        #[test]
+        fn teardown_retains_pending_identity_and_legacy_descriptors_cannot_reopen() {
+            let temp = TempDir::new().unwrap();
+            let store = FeatureStateStore::new(temp.path());
+            let mut entry = sample_metadata(temp.path(), "eta");
+            let mut tunnel = FeatureTunnelState::disabled(Some("cloudflared".into()), "unverified");
+            let legacy: StoredTunnelDescriptor =
+                serde_json::from_str(r#"{"tunnel_id":"abc"}"#).unwrap();
+            tunnel.descriptor = Some(legacy.clone());
+            entry.tunnel = Some(tunnel.clone());
+            assert!(FeatureWorkflow::require_resolved_tunnel(Some(&entry), true).is_err());
+            tunnel.descriptor = Some(StoredTunnelDescriptor {
+                cloudflare_scope: Some(crate::cloudflare::CloudflareScope {
+                    account_id: "acct".into(),
+                    zone_id: "zone".into(),
+                }),
+                ..legacy
+            });
+            tunnel.cleanup_pending = true;
+            entry.tunnel = Some(tunnel.clone());
+            store.record_start(entry).unwrap();
+            store.record_teardown("eta").unwrap();
+            let removed = store.get_feature("eta").unwrap().unwrap();
+            assert!(FeatureWorkflow::require_resolved_tunnel(Some(&removed), true).is_err());
+            let residue = removed.tunnel.unwrap();
+            assert!(residue.cleanup_pending);
+            assert_eq!(residue.descriptor, tunnel.descriptor);
         }
 
         #[test]

@@ -68,6 +68,13 @@ impl StateDirLock {
     }
 }
 
+impl StateDirLock {
+    /// Nested holders are covered by their outer lock. Unlocked fallbacks are not.
+    pub(crate) fn is_held(&self) -> bool {
+        HELD_LOCKS.with(|held| held.borrow().contains(&self.dir))
+    }
+}
+
 impl Drop for StateDirLock {
     fn drop(&mut self) {
         if let Some(file) = self.file.take() {

@@ -174,7 +174,17 @@ fn run_remove(args: TunnelRemoveArgs) -> Result<()> {
         return Ok(());
     }
 
-    humanln!("🧹 Tunnel removed");
+    if summary.provider_residue.is_some() {
+        humanln!("Local tunnel disabled. Remote cleanup pending.");
+    } else if summary
+        .previous_state
+        .as_ref()
+        .is_some_and(|state| state.descriptor.is_some())
+    {
+        humanln!("🧹 Tunnel removed");
+    } else {
+        humanln!("Local tunnel metadata removed");
+    }
     humanln!("  Feature: {}", summary.work_feature);
     if !summary.warnings.is_empty() {
         humanln!();

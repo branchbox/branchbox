@@ -232,7 +232,20 @@ The keys are listed in the [configuration reference](./configuration.md). Exampl
 ### `tunnel` {#tunnel}
 
 - `tunnel open --json`: `{work_feature, state, warnings}`.
-- `tunnel remove --json`: `{work_feature, previous_state, updated_state, warnings}`.
+- `tunnel remove --json` returns `{work_feature, previous_state, updated_state, warnings}`.
+  An unverified provider cleanup exits nonzero. The registration, connector token and worktree
+  environment remain available for retry. A successful provider step may already have changed
+  remote state. Retry confirms absent resources independently. `--force` permits local removal
+  and reports possible provider residue in `warnings` and `updated_state.notes`.
+  While `updated_state.cleanup_pending` is true, reopening is blocked and another remove must
+  confirm provider cleanup. When known, the descriptor retains the original tunnel ID and
+  `cloudflare_scope` (account and zone IDs) without a token path. Older descriptors without
+  that scope need ownership verification before cleanup. A changed account or an incomplete
+  provider lookup cannot confirm removal.
+  `feature teardown` stops before other cleanup with `teardown_refused` on ordinary failure.
+  Forced teardown records `tunnel-cleanup-unverified` in runtime residue. A legacy connector
+  file without a recorded tunnel ID requires manual verification. Its hostname alone grants
+  no authority to delete a tunnel or DNS record.
 - `tunnel credentials set --account-id ID --api-token-stdin [--clear] --json`: `{schema_version, credentials_path, account_id, token_present}`. The token is read from stdin only and never appears in output.
 
 ### `doctor --json` {#doctor}

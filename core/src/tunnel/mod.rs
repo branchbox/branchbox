@@ -28,6 +28,7 @@ pub struct TunnelDescriptor {
     pub provider: String,
     pub tunnel_name: Option<String>,
     pub tunnel_id: Option<String>,
+    pub cloudflare_scope: Option<crate::cloudflare::CloudflareScope>,
     pub hostname: String,
     pub token_path: Option<PathBuf>,
 }

@@ -264,15 +264,43 @@ impl<'a> CloudflaredProvider<'a> {
         Ok(path.canonicalize().unwrap_or(path))
     }
 
+    pub(crate) fn teardown_with_connector(
+        &self,
+        descriptor: &TunnelDescriptor,
+        stop_owned: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let id = descriptor
+            .tunnel_id
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                Error::validation(
+                    "Missing recorded Cloudflare tunnel ID. Restore the descriptor and retry",
+                )
+            })?;
+        let scope=descriptor.cloudflare_scope.as_ref().ok_or_else(||Error::validation(
+            "Original Cloudflare account and zone are unknown. Verify ownership and restore the descriptor before retrying"
+        ))?;
+        let missing = || {
+            Error::validation("Cannot verify Cloudflare cleanup. Restore automation and account/API credentials, then retry")
+        };
+        if !self.has_automation_credentials() {
+            return Err(missing());
+        }
+        // Do not relay a raw request error, API response, account value or path to the CLI.
+        let client = self.build_client().map_err(|_| missing())?;
+        client.cleanup_feature_tunnel(id, &descriptor.hostname, scope, stop_owned)
+    }
+
     fn configure_existing_tunnel(
         &self,
         client: &CloudflareClient,
         summary: &TunnelSummary,
         intent: &ProvisioningIntent<'_>,
-        dns_zone: &str,
+        zone_id: &str,
     ) -> Result<()> {
         client.configure_tunnel(&summary.id, intent.hostname, intent.service_url)?;
-        client.ensure_cname_record(intent.hostname, dns_zone, &summary.id)?;
+        client.ensure_cname_in_zone(intent.hostname, zone_id, &summary.id)?;
         Ok(())
     }
 
@@ -281,21 +309,24 @@ impl<'a> CloudflaredProvider<'a> {
         client: &CloudflareClient,
         provision: &TunnelProvision,
         intent: &ProvisioningIntent<'_>,
-        dns_zone: &str,
+        zone_id: &str,
     ) -> Result<()> {
         client.configure_tunnel(&provision.id, intent.hostname, intent.service_url)?;
-        client.ensure_cname_record(intent.hostname, dns_zone, &provision.id)?;
+        client.ensure_cname_in_zone(intent.hostname, zone_id, &provision.id)?;
         Ok(())
     }
-}
 
-impl<'a> TunnelProvider for CloudflaredProvider<'a> {
-    fn name(&self) -> &str {
-        "cloudflared"
-    }
-
-    fn provision(&self, intent: &ProvisioningIntent<'_>) -> Result<ProvisioningOutcome> {
+    pub(crate) fn provision_bound(
+        &self,
+        intent: &ProvisioningIntent<'_>,
+        original: Option<&TunnelDescriptor>,
+    ) -> Result<ProvisioningOutcome> {
         if !self.has_automation_credentials() {
+            if original.is_some() {
+                return Err(Error::validation(
+                    "Restore Cloudflare credentials to reopen the recorded tunnel",
+                ));
+            }
             let reason = if self.config.manual_instructions {
                 "Cloudflare automation disabled during init; follow manual steps.".to_string()
             } else if let Err(err) = self.account_id() {
@@ -311,14 +342,29 @@ impl<'a> TunnelProvider for CloudflaredProvider<'a> {
         let client = self.build_client()?;
         let tunnel_name = self.tunnel_name(intent.feature_name);
         let dns_zone = self.dns_zone(intent.hostname)?;
+        let scope = client.feature_scope(intent.hostname, &dns_zone)?;
 
-        match client.find_tunnel_by_name(&tunnel_name)? {
+        let found = client.find_tunnel_by_name(&tunnel_name)?;
+        if let Some(previous) = original {
+            if previous.provider != self.name()
+                || previous.cloudflare_scope.as_ref() != Some(&scope)
+                || previous.hostname != intent.hostname
+                || previous.tunnel_name.as_ref() != Some(&tunnel_name)
+                || !found
+                    .as_ref()
+                    .is_some_and(|t| previous.tunnel_id.as_ref() == Some(&t.id))
+            {
+                return Err(Error::validation("Recorded tunnel identity changed. Restore the original configuration before reopening"));
+            }
+        }
+        match found {
             Some(existing) => {
-                self.configure_existing_tunnel(&client, &existing, intent, &dns_zone)?;
+                self.configure_existing_tunnel(&client, &existing, intent, &scope.zone_id)?;
                 let token_path = self.existing_connector_token_path(intent.feature_name);
                 let descriptor = TunnelDescriptor {
                     provider: self.name().to_string(),
                     tunnel_name: Some(tunnel_name),
+                    cloudflare_scope: Some(scope),
                     tunnel_id: Some(existing.id.clone()),
                     hostname: intent.hostname.to_string(),
                     token_path,
@@ -330,7 +376,7 @@ impl<'a> TunnelProvider for CloudflaredProvider<'a> {
             }
             None => {
                 let provision = client.create_tunnel(&tunnel_name)?;
-                self.configure_new_tunnel(&client, &provision, intent, &dns_zone)?;
+                self.configure_new_tunnel(&client, &provision, intent, &scope.zone_id)?;
 
                 let token_path =
                     self.write_connector_token(intent.feature_name, &provision.token)?;
@@ -338,6 +384,7 @@ impl<'a> TunnelProvider for CloudflaredProvider<'a> {
                 let descriptor = TunnelDescriptor {
                     provider: self.name().to_string(),
                     tunnel_name: Some(tunnel_name),
+                    cloudflare_scope: Some(scope),
                     tunnel_id: Some(provision.id.clone()),
                     hostname: intent.hostname.to_string(),
                     token_path: Some(token_path.clone()),
@@ -349,6 +396,16 @@ impl<'a> TunnelProvider for CloudflaredProvider<'a> {
                 })
             }
         }
+    }
+}
+
+impl<'a> TunnelProvider for CloudflaredProvider<'a> {
+    fn name(&self) -> &str {
+        "cloudflared"
+    }
+
+    fn provision(&self, intent: &ProvisioningIntent<'_>) -> Result<ProvisioningOutcome> {
+        self.provision_bound(intent, None)
     }
 
     fn status(&self, descriptor: &TunnelDescriptor) -> Result<TunnelStatus> {
@@ -375,31 +432,11 @@ impl<'a> TunnelProvider for CloudflaredProvider<'a> {
     }
 
     fn teardown(&self, descriptor: &TunnelDescriptor) -> Result<()> {
-        if !self.has_automation_credentials() {
-            return Ok(());
-        }
-
-        let client = self.build_client()?;
-
-        if let Some(tunnel_id) = descriptor.tunnel_id.as_ref() {
-            if let Err(err) = client.delete_tunnel(tunnel_id) {
-                tracing::warn!("Failed to delete Cloudflare tunnel {}: {}", tunnel_id, err);
-            }
-        }
-
-        if !descriptor.hostname.is_empty() {
-            let zone = self.dns_zone(&descriptor.hostname)?;
-            if let Err(err) = client.delete_dns_record(&descriptor.hostname, &zone) {
-                tracing::warn!(
-                    "Failed to delete DNS record {} in zone {}: {}",
-                    descriptor.hostname,
-                    zone,
-                    err
-                );
-            }
-        }
-
-        Ok(())
+        self.teardown_with_connector(descriptor, || {
+            Err(Error::validation(
+                "Active connector. Verify local ownership before retrying",
+            ))
+        })
     }
 }
 
@@ -413,6 +450,39 @@ mod tests {
     use tempfile::TempDir;
 
     static CLOUDFLARE_API_BASE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    #[test]
+    fn cleanup_refuses_missing_credentials_without_connecting() {
+        let config = CloudflaredConfig {
+            manual_instructions: false,
+            api_token_path: None,
+            ..Default::default()
+        };
+        let provider = CloudflaredProvider::new(&config, Path::new("."));
+        let descriptor = TunnelDescriptor {
+            provider: "cloudflared".into(),
+            tunnel_name: None,
+            tunnel_id: Some("abc".into()),
+            cloudflare_scope: Some(crate::cloudflare::CloudflareScope {
+                account_id: "acct".into(),
+                zone_id: "zone".into(),
+            }),
+            hostname: "a.example.com".into(),
+            token_path: None,
+        };
+        let error = provider
+            .teardown_with_connector(&descriptor, || panic!("no connector access"))
+            .unwrap_err();
+        assert!(error.to_string().contains("credentials"));
+        let legacy = TunnelDescriptor {
+            cloudflare_scope: None,
+            ..descriptor
+        };
+        let error = provider
+            .teardown_with_connector(&legacy, || panic!("no connector access"))
+            .unwrap_err();
+        assert!(error.to_string().contains("account and zone are unknown"));
+    }
 
     #[test]
     fn manual_outcome_when_credentials_missing() {
@@ -467,7 +537,7 @@ mod tests {
             .expect_at_least(1)
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"success":true,"errors":[],"result":[]}"#)
+            .with_body(r#"{"success":true,"errors":[],"result_info":{"page":1,"per_page":20,"count":0,"total_count":0,"total_pages":1},"result":[]}"#)
             .create();
 
         let create = server
@@ -503,7 +573,7 @@ mod tests {
             .expect_at_least(1)
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"success":true,"errors":[],"result":[{"id":"zone-id"}]}"#)
+            .with_body(r#"{"success":true,"errors":[],"result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},"result":[{"id":"zone-id","name":"example.com","account":{"id":"acct"}}]}"#)
             .create();
 
         let hostname = "login.dev.example.com";
@@ -517,7 +587,7 @@ mod tests {
             .expect_at_least(1)
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"success":true,"errors":[],"result":[]}"#)
+            .with_body(r#"{"success":true,"errors":[],"result_info":{"page":1,"per_page":20,"count":0,"total_count":0,"total_pages":1},"result":[]}"#)
             .create();
 
         let create_record = server
@@ -549,6 +619,11 @@ mod tests {
                 assert_eq!(descriptor.hostname, hostname);
                 assert_eq!(descriptor.tunnel_id.as_deref(), Some("tunnel-id"));
                 assert_eq!(descriptor.tunnel_name.as_deref(), Some(expected_tunnel));
+                let binding = descriptor.cloudflare_scope.as_ref().unwrap();
+                assert_eq!(
+                    (&*binding.account_id, &*binding.zone_id),
+                    ("acct", "zone-id")
+                );
 
                 let expected_path = provider.connector_token_path("feature/login");
                 let expected_canon = expected_path.canonicalize().ok();
@@ -624,7 +699,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(format!(
-                "{{\"success\":true,\"errors\":[],\"result\":[{{\"id\":\"tunnel-id\",\"name\":\"{}\",\"deleted_at\":null}}]}}",
+                "{{\"success\":true,\"errors\":[],\"result_info\":{{\"page\":1,\"per_page\":20,\"count\":1,\"total_count\":1,\"total_pages\":1}},\"result\":[{{\"id\":\"tunnel-id\",\"name\":\"{}\",\"deleted_at\":null}}]}}",
                 expected_tunnel
             ))
             .create();
@@ -652,7 +727,7 @@ mod tests {
             .expect_at_least(1)
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"success":true,"errors":[],"result":[{"id":"zone-id"}]}"#)
+            .with_body(r#"{"success":true,"errors":[],"result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},"result":[{"id":"zone-id","name":"example.com","account":{"id":"acct"}}]}"#)
             .create();
 
         let dns_records = server
@@ -665,7 +740,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
-                r#"{"success":true,"errors":[],"result":[{"id":"record-123","content":"tunnel-id.cfargotunnel.com"}]}"#,
+                r#"{"success":true,"errors":[],"result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},"result":[{"id":"record-123","content":"tunnel-id.cfargotunnel.com"}]}"#,
             )
             .create();
 
@@ -780,7 +855,7 @@ mod tests {
             ))
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"success":true,"errors":[],"result":[]}"#)
+            .with_body(r#"{"success":true,"errors":[],"result_info":{"page":1,"per_page":20,"count":0,"total_count":0,"total_pages":1},"result":[]}"#)
             .create();
 
         let create = server
@@ -805,7 +880,7 @@ mod tests {
             .match_query(Matcher::UrlEncoded("name".into(), "example.com".into()))
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"success":true,"errors":[],"result":[{"id":"zone-id"}]}"#)
+            .with_body(r#"{"success":true,"errors":[],"result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},"result":[{"id":"zone-id","name":"example.com","account":{"id":"acct-from-env"}}]}"#)
             .create();
 
         let records = server
@@ -816,7 +891,7 @@ mod tests {
             ))
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"success":true,"errors":[],"result":[]}"#)
+            .with_body(r#"{"success":true,"errors":[],"result_info":{"page":1,"per_page":20,"count":0,"total_count":0,"total_pages":1},"result":[]}"#)
             .create();
 
         let create_record = server

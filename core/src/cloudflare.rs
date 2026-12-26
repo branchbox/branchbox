@@ -12,6 +12,9 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
 
+mod cleanup;
+pub use cleanup::CloudflareScope;
+
 const API_BASE: &str = "https://api.cloudflare.com/client/v4";
 const USER_AGENT_VALUE: &str = "branchbox/feature-workflow";
 
@@ -102,10 +105,18 @@ impl CloudflareClient {
             self.http.get(url).query(&[("name", name)]).send()?.json()?;
 
         let tunnels = resp.into_result()?;
-        Ok(tunnels
-            .into_iter()
-            .find(|tunnel| tunnel.deleted_at.is_none())
-            .map(TunnelSummary::from))
+        let mut active = tunnels.into_iter().filter(|t| t.deleted_at.is_none());
+        let found = active.next();
+        if active.next().is_some()
+            || found.as_ref().is_some_and(|t| {
+                t.name != name || t.id.is_empty() || !is_valid_cloudflare_account_id(&t.id)
+            })
+        {
+            return Err(Error::validation(
+                "Cloudflare tunnel name does not establish a unique identity",
+            ));
+        }
+        Ok(found.map(TunnelSummary::from))
     }
 
     /// Provision a new tunnel and return its id + token.
@@ -171,35 +182,28 @@ impl CloudflareClient {
         base_domain: &str,
         tunnel_id: &str,
     ) -> Result<()> {
-        if let Some(zone_id) = self.lookup_zone_id(base_domain)? {
-            let target = format!("{tunnel_id}.cfargotunnel.com");
-            if let Some(existing) = self.get_dns_record(&zone_id, hostname)? {
-                if existing.content == target {
-                    return Ok(());
-                }
-
-                self.update_dns_record(&zone_id, &existing.id, hostname, &target)?;
-            } else {
-                self.create_dns_record(&zone_id, hostname, &target)?;
-            }
-        } else {
-            return Err(Error::validation(format!(
-                "Cloudflare zone not found for {}",
-                base_domain
-            )));
-        }
-
-        Ok(())
+        let zone_id = self.lookup_zone_id(base_domain)?.ok_or_else(|| {
+            Error::validation(format!("Cloudflare zone not found for {base_domain}"))
+        })?;
+        self.ensure_cname_in_zone(hostname, &zone_id, tunnel_id)
     }
 
-    /// Delete a tunnel by id.
-    pub fn delete_tunnel(&self, tunnel_id: &str) -> Result<()> {
-        let url = format!(
-            "{}/accounts/{}/cfd_tunnel/{}",
-            self.api_base, self.account_id, tunnel_id
-        );
-        let resp: ApiResponse<serde_json::Value> = self.http.delete(url).send()?.json()?;
-        resp.into_result().map(|_| ())
+    pub(crate) fn ensure_cname_in_zone(
+        &self,
+        hostname: &str,
+        zone_id: &str,
+        tunnel_id: &str,
+    ) -> Result<()> {
+        let target = format!("{tunnel_id}.cfargotunnel.com");
+        if let Some(existing) = self.get_dns_record(zone_id, hostname)? {
+            if existing.content == target {
+                return Ok(());
+            }
+            self.update_dns_record(zone_id, &existing.id, hostname, &target)?;
+        } else {
+            self.create_dns_record(zone_id, hostname, &target)?;
+        }
+        Ok(())
     }
 
     /// Get the token for an existing tunnel.
@@ -212,26 +216,12 @@ impl CloudflareClient {
         resp.into_result()
     }
 
-    /// Delete DNS records matching the hostname. Returns true if a record was deleted.
-    pub fn delete_dns_record(&self, hostname: &str, base_domain: &str) -> Result<bool> {
-        let Some(zone_id) = self.lookup_zone_id(base_domain)? else {
-            return Ok(false);
-        };
-
-        let records = self.get_dns_records(&zone_id, hostname)?;
-        let mut deleted = false;
-
-        for record in records {
-            let url = format!(
-                "{}/zones/{}/dns_records/{}",
-                self.api_base, zone_id, record.id
-            );
-            let resp: ApiResponse<serde_json::Value> = self.http.delete(url).send()?.json()?;
-            resp.into_result()?;
-            deleted = true;
-        }
-
-        Ok(deleted)
+    /// Unscoped deletion is unsafe even for a unique hostname. Retain the API for older callers.
+    #[deprecated(note = "use delete_tunnel_dns with the recorded tunnel ID")]
+    pub fn delete_dns_record(&self, _hostname: &str, _base_domain: &str) -> Result<bool> {
+        Err(Error::validation(
+            "Refusing DNS deletion without a recorded tunnel ID",
+        ))
     }
 
     fn lookup_zone_id(&self, base_domain: &str) -> Result<Option<String>> {
@@ -337,6 +327,8 @@ struct ApiResponse<T> {
 struct ApiListResponse<T> {
     success: bool,
     #[serde(default)]
+    result_info: serde_json::Value,
+    #[serde(default)]
     errors: Vec<ApiError>,
     #[serde(bound(deserialize = "T: DeserializeOwned"))]
     result: Option<Vec<T>>,
@@ -355,9 +347,12 @@ impl<T> ApiResponse<T> {
 
 impl<T> ApiListResponse<T> {
     fn into_result(self) -> Result<Vec<T>> {
-        if self.success {
-            self.result
-                .ok_or_else(|| Error::validation("Cloudflare API response missing `result` field"))
+        if self.success && self.errors.is_empty() {
+            let rows = self
+                .result
+                .ok_or_else(|| Error::validation("Cloudflare API response missing result field"))?;
+            cleanup::validate_page(&self.result_info, rows.len())?;
+            Ok(rows)
         } else {
             Err(Error::validation(format_api_errors(self.errors)))
         }
@@ -534,6 +529,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},
                 "result": [{
                     "id": "tunnel-123",
                     "name": "test-tunnel",
@@ -569,6 +565,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":0,"total_count":0,"total_pages":1},
                 "result": []
             }"#,
             )
@@ -597,6 +594,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},
                 "result": [{
                     "id": "tunnel-123",
                     "name": "test-tunnel",
@@ -714,7 +712,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
-                "result": {}
+                "result": {"id":"tunnel-123"}
             }"#,
             )
             .create();
@@ -805,6 +803,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":0,"total_count":0,"total_pages":1},
                 "result": []
             }"#,
             )
@@ -835,6 +834,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},
                 "result": [{"id": "zone-123"}]
             }"#,
             )
@@ -852,6 +852,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":0,"total_count":0,"total_pages":1},
                 "result": []
             }"#,
             )
@@ -896,6 +897,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},
                 "result": [{"id": "zone-123"}]
             }"#,
             )
@@ -913,6 +915,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},
                 "result": [{"id": "record-123", "content": "old-tunnel.cfargotunnel.com"}]
             }"#,
             )
@@ -957,6 +960,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},
                 "result": [{"id": "zone-123"}]
             }"#,
             )
@@ -974,6 +978,7 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},
                 "result": [{"id": "record-123", "content": "tunnel-123.cfargotunnel.com"}]
             }"#,
             )
@@ -993,18 +998,14 @@ mod tests {
         let mut server = mockito::Server::new();
 
         let zone_mock = server
-            .mock("GET", "/zones")
-            .match_query(mockito::Matcher::UrlEncoded(
-                "name".into(),
-                "example.com".into(),
-            ))
+            .mock("GET", "/zones/zone-123")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
                 r#"{
                 "success": true,
                 "errors": [],
-                "result": [{"id": "zone-123"}]
+                "result": {"id":"zone-123","name":"example.com","account":{"id":"test-account"}}
             }"#,
             )
             .create();
@@ -1021,11 +1022,15 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
-                "result": [{"id": "record-123", "content": "tunnel-123.cfargotunnel.com"}]
+                "result_info":{"page":1,"per_page":20,"count":1,"total_count":1,"total_pages":1},
+                "result": [{"id": "record-123", "type": "CNAME", "name":"test.example.com", "content": "tunnel-123.cfargotunnel.com"}]
             }"#,
             )
             .create();
 
+        let recheck = server.mock("GET", "/zones/zone-123/dns_records/record-123")
+            .with_body(r#"{"success":true,"result":{"id":"record-123","name":"test.example.com","type":"CNAME","content":"tunnel-123.cfargotunnel.com"}}"#)
+            .create();
         let dns_delete_mock = server
             .mock("DELETE", "/zones/zone-123/dns_records/record-123")
             .with_status(200)
@@ -1034,38 +1039,43 @@ mod tests {
                 r#"{
                 "success": true,
                 "errors": [],
-                "result": {}
+                "result": {"id":"record-123"}
             }"#,
             )
             .create();
 
         let client =
             CloudflareClient::with_base_url("test_token", "test-account", server.url()).unwrap();
-        let result = client.delete_dns_record("test.example.com", "example.com");
+        let result = client.delete_tunnel_dns(
+            "test.example.com",
+            &CloudflareScope {
+                account_id: "test-account".into(),
+                zone_id: "zone-123".into(),
+            },
+            "tunnel-123",
+        );
 
         assert!(result.is_ok());
         assert!(result.unwrap());
         zone_mock.assert();
         dns_get_mock.assert();
+        recheck.assert();
         dns_delete_mock.assert();
     }
 
     #[test]
-    fn test_delete_dns_record_not_found() {
+    fn test_delete_dns_unknown_zone_is_not_verified_absence() {
         let mut server = mockito::Server::new();
 
         let zone_mock = server
-            .mock("GET", "/zones")
-            .match_query(mockito::Matcher::UrlEncoded(
-                "name".into(),
-                "example.com".into(),
-            ))
+            .mock("GET", "/zones/zone-123")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
                 r#"{
                 "success": true,
                 "errors": [],
+                "result_info":{"page":1,"per_page":20,"count":0,"total_count":0,"total_pages":1},
                 "result": []
             }"#,
             )
@@ -1073,10 +1083,19 @@ mod tests {
 
         let client =
             CloudflareClient::with_base_url("test_token", "test-account", server.url()).unwrap();
-        let result = client.delete_dns_record("test.example.com", "example.com");
+        let result = client.delete_tunnel_dns(
+            "test.example.com",
+            &CloudflareScope {
+                account_id: "test-account".into(),
+                zone_id: "zone-123".into(),
+            },
+            "tunnel-123",
+        );
 
-        assert!(result.is_ok());
-        assert!(!result.unwrap());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("ownership cannot be verified"));
         zone_mock.assert();
     }
 }
