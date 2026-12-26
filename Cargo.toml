@@ -7,7 +7,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.13.4"
+version = "0.14.0"
 edition = "2021"
 # std File::lock/try_lock (registry lock in core/src/atomic_fs.rs) needs 1.89.
 rust-version = "1.89"
