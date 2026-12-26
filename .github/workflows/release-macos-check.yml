@@ -55,3 +55,59 @@ jobs:
           strip "$binary"
           file "$binary"
           lipo "$binary" -verify_arch ${{ matrix.arch }}
+
+  rehearse:
+    name: Rehearse v0.14.0 without publishing
+    if: github.event.pull_request.head.repo.full_name == 'branchbox/branchbox' && github.head_ref == 'codex/prepare-branchbox-v0140'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f0d0dc772c4f4200f64002ba1081b8f4da01675d
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the versioned source and its pre-bump documentation commit
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^{tree})" = 'cd9ce4d376356242a1166d0c812e3dbfa0fd22cc'
+          test "$(git rev-parse HEAD^)" = '1eec870bd8180145bc362552e81db7d78f3a84a1'
+          test "$(git rev-parse HEAD^^)" = '7a9eaba64e3bdc2346b7466ba6bbbfd55256bcaa'
+          test "$(git rev-parse origin/main)" = '7a9eaba64e3bdc2346b7466ba6bbbfd55256bcaa'
+          test "$(git rev-parse v0.13.4^{commit})" = 'a00b3ee9a0acce000ee8f478dc0d6a8a24b3c7df'
+          test -z "$(git tag -l v0.14.0)"
+          git diff --exit-code HEAD^ HEAD -- . ':!Cargo.toml' ':!Cargo.lock'
+          git diff --exit-code HEAD^^ HEAD^ -- . ':!CHANGELOG.md' ':!RELEASING.md'
+          git switch -c main HEAD^
+          git branch --set-upstream-to=origin/main
+          test -z "$(git status --porcelain)"
+          git log -2 --format='%H %s'
+      - name: Verify cargo-release 1.1.5
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 -o tool.tar.gz https://github.com/crate-ci/cargo-release/releases/download/v1.1.5/cargo-release-v1.1.5-x86_64-unknown-linux-musl.tar.gz
+          echo '229b9979a5dce8ea0baa65a8f91c913bac4f3f6e4c6d925fc0674aeebb1370f3  tool.tar.gz' | sha256sum --check
+          mkdir tool
+          tar -xzf tool.tar.gz -C tool
+          bin="$(find tool -type f -name cargo-release -print -quit)"
+          test -x "$bin"
+          dirname "$(realpath "$bin")" >> "$GITHUB_PATH"
+      - name: Run the standard dry run with the repository's test hook
+        run: |
+          set -euo pipefail
+          cargo release --version
+          cargo release --workspace minor --dry-run
+          test -z "$(git status --porcelain)"
+          test "$(git rev-parse HEAD)" = '1eec870bd8180145bc362552e81db7d78f3a84a1'
+          test -z "$(git tag -l v0.14.0)"
+          echo 'Dry run left the commit, tracked files and tags unchanged'
+      - name: Verify all three versions and test the exact versioned tree
+        run: |
+          set -euo pipefail
+          git switch --detach f0d0dc772c4f4200f64002ba1081b8f4da01675d
+          cargo metadata --locked --format-version 1 --no-deps | jq -e '[.packages[] | {name, version}] | (debug | length == 3 and all(.version == "0.14.0"))'
+          cargo test --all-features
+          test -z "$(git status --porcelain)"
+          test -z "$(git tag -l v0.14.0)"
