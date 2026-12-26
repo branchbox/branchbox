@@ -468,6 +468,7 @@ Use this checklist for each release:
 
 | Version | Date | Type | Notes |
 |---------|------|------|-------|
+| 0.14.0 | 2026-12-26 | Minor | Preserve unresolved Cloudflare cleanup for retry, address Rust security advisories and verify Intel and Apple silicon CLI builds on macOS 15 |
 | [0.13.4](https://github.com/branchbox/branchbox/releases/tag/v0.13.4) | 2026-09-10 | Patch | Create the in-guest replay ledger with owner-only permissions atomically; restore non-Unix builds |
 | 0.13.3 | 2026-09-09 | Patch | Consolidated 0.13.0–0.13.3 notes: managed in-guest runtime, signed leases and provider credential handling |
 | 0.12.1 | 2026-08-20 | Patch | Keep CLI diagnostics on stderr so machine-readable JSON stdout remains valid |

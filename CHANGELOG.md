@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-26
+
+### Release highlights
+
+- [#116](https://github.com/branchbox/branchbox/pull/116) keeps the worktree and tunnel
+  details available for retry when BranchBox cannot confirm Cloudflare cleanup. Check the
+  original account and zone before retrying. Forced local removal can leave remote resources
+  and blocks reopening until cleanup is confirmed.
+- [#117](https://github.com/branchbox/branchbox/pull/117) updates locked Rust dependencies
+  and the agent's SQLite binding. The audit cleared 12 reported vulnerabilities and still
+  reports 13 advisory warnings.
+- [#113](https://github.com/branchbox/branchbox/pull/113) moves the Apple silicon and Intel
+  CLI release builds to macOS 15 and adds build checks for both architectures.
+
+The sections below include the other changes on main since [v0.13.4](https://github.com/branchbox/branchbox/releases/tag/v0.13.4).
+
 ### Fixed
 
 #### CLI and core
