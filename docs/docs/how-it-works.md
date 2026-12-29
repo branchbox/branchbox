@@ -234,7 +234,10 @@ Modules are composable features that run during the worktree lifecycle:
 | **Tunnel** | Provision a configured feature tunnel | When enabled and not skipped; provider and credentials determine automatic or manual setup |
 | **Specs** | Feature spec lifecycle | If `docs/features/` exists |
 
-Modules run in dependency order. You can skip any module with `--skip-module`.
+Modules run in dependency order. You can skip any module with `--skip-module`. During
+`feature start`, the Compose configuration is checked last, once BranchBox has written the tunnel's
+`.devcontainer/.cloudflared.env`. A required file that is still missing then is reported as a failed
+compose module.
 
 ## The Registry
 
